@@ -508,6 +508,13 @@ def test_config_defaults_v191():
     plugin, mod, _ = _new_plugin("vcfg")
     try:
         assert plugin.config.snowluma.msg_backtrack_api == BACKTRACK_API
-        assert plugin.config.plugin.config_version == "1.9.1"
+        # config_version 是插件自维护的版本标记，与 manifest 同步即可，
+        # 不钉死具体版本号（否则每次 bump 都要改这条断言）。
+        import json
+
+        manifest_version = json.loads(
+            (PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8")
+        )["version"]
+        assert plugin.config.plugin.config_version == manifest_version
     finally:
         asyncio.run(plugin.on_unload())

@@ -1037,3 +1037,151 @@ def test_dispatch_passes_logger_info_end_to_end(tmp_path, monkeypatch, caplog):
         assert "Logging error" not in caplog.text
     finally:
         asyncio.run(plugin.on_unload())
+
+
+# ── 13. v1.9.2 轨道嗅探：纯音频 MP4 不再误判视频 ─────────────────
+#
+# 真机 11-21 11:59：群文件 12.mp3 实为 MP4 容器封装的纯音频（ftyp=mp42/isom，
+# 只有 soun 轨）。占位名「附件」无扩展名 → 内容嗅探只看 ftyp 品牌 → 误判 mp4
+# 视频，走更贵的视频理解通道（57s 仅 1 块）。修法：容器命中后读 moov→trak→
+# mdia→hdlr，有 vide 轨才判视频，只有 soun 轨判音频（m4a）。
+
+
+def _trak(handler: bytes) -> bytes:
+    """合成 trak→mdia→hdlr，handler_type 为 vide/soun。"""
+    hdlr_body = bytes(4) + bytes(4) + handler + bytes(12) + b"\x00"
+    hdlr = _box(b"hdlr", hdlr_body)
+    mdia = _box(b"mdia", hdlr)
+    return _box(b"trak", mdia)
+
+
+def _mp4_tracks(
+    path: Path,
+    handlers: list,
+    brand: bytes = b"isom",
+    seconds: float = 5.0,
+) -> Path:
+    """合成带轨道的 MP4：ftyp(brand) + moov(mvhd + trak...) + mdat。"""
+    ftyp = _box(b"ftyp", brand + struct.pack(">I", 512) + b"isomiso2mp41")
+    mvhd_body = (
+        bytes(4) + bytes(8)
+        + struct.pack(">I", 1000) + struct.pack(">I", int(seconds * 1000))
+        + bytes(80)
+    )
+    moov = _box(b"moov", _box(b"mvhd", mvhd_body) + b"".join(_trak(h) for h in handlers))
+    mdat = _box(b"mdat", b"\x00" * 64)
+    path.write_bytes(ftyp + moov + mdat)
+    return path
+
+
+def test_probe_media_kind_audio_only_mp4(tmp_path):
+    """只有 soun 轨的 mp42/isom MP4 → audio（11-21 缺陷的核心）。"""
+    for brand in (b"mp42", b"isom", b"mp41"):
+        p = _mp4_tracks(tmp_path / f"audio_{brand.decode()}.mp4", [b"soun"], brand=brand)
+        assert fr_video.probe_media_kind(str(p)) == "audio", brand
+
+
+def test_probe_media_kind_video_track(tmp_path):
+    """含 vide 轨（无论是否带音轨）→ video。"""
+    p = _mp4_tracks(tmp_path / "v.mp4", [b"vide"])
+    assert fr_video.probe_media_kind(str(p)) == "video"
+    p2 = _mp4_tracks(tmp_path / "av.mp4", [b"vide", b"soun"])
+    assert fr_video.probe_media_kind(str(p2)) == "video"
+
+
+def test_probe_media_kind_m4a_brand(tmp_path):
+    """M4A /M4B 品牌直接判 audio（无需读轨道）。"""
+    p = _mp4_tracks(tmp_path / "m4a.mp4", [b"soun"], brand=b"M4A ")
+    assert fr_video.probe_media_kind(str(p)) == "audio"
+
+
+def test_probe_media_kind_no_tracks_fallback_video(tmp_path):
+    """moov 里无轨道信息（合成最小 MP4）→ 回退容器判定 video（旧行为）。"""
+    p = _mp4(tmp_path / "minimal.mp4")  # 只有 mvhd，无 trak
+    assert fr_video.probe_media_kind(str(p)) == "video"
+
+
+def test_probe_media_kind_corrupt_moov_fallback(tmp_path):
+    """moov 损坏/读不出 → 回退 video，不抛异常。"""
+    ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 512) + b"isom")
+    # 声明一个超大 moov（>16MB）触发损坏判定
+    bad_moov = struct.pack(">I", 32 * 1024 * 1024) + b"moov" + b"\x00" * 16
+    p = tmp_path / "bad.mp4"
+    p.write_bytes(ftyp + bad_moov)
+    assert fr_video.probe_media_kind(str(p)) == "video"
+
+
+def test_probe_media_kind_non_mp4_returns_empty(tmp_path):
+    """非 mp4 家族（avi/mkv/文本）→ 空串，交给 sniff_video_format。"""
+    p = _avi(tmp_path / "a.avi")
+    assert fr_video.probe_media_kind(str(p)) == ""
+    txt = tmp_path / "t.txt"
+    txt.write_bytes(b"hello world plain text")
+    assert fr_video.probe_media_kind(str(txt)) == ""
+
+
+def test_sniff_video_head_audio_only_mp4_yields_empty(tmp_path):
+    """plugin._sniff_video_head：纯音频 MP4 返回空（让位音频嗅探）。"""
+    from fakehost import load_plugin_module
+
+    mod = load_plugin_module(PLUGIN_DIR, "fr_sniff_audio_mp4")
+    p = _mp4_tracks(tmp_path / "song.mp4", [b"soun"], brand=b"mp42")
+    assert mod.FileReaderPlugin._sniff_video_head(str(p)) == ""
+
+
+def test_sniff_video_head_video_mp4_keeps_mp4(tmp_path):
+    """plugin._sniff_video_head：含 vide 轨仍返回 mp4。"""
+    from fakehost import load_plugin_module
+
+    mod = load_plugin_module(PLUGIN_DIR, "fr_sniff_video_mp4")
+    p = _mp4_tracks(tmp_path / "clip.mp4", [b"vide", b"soun"], brand=b"isom")
+    assert mod.FileReaderPlugin._sniff_video_head(str(p)) == "mp4"
+
+
+def test_dispatch_audio_only_mp4_noext_goes_audio(tmp_path, monkeypatch):
+    """11-21 真机回归：占位名「附件」+ 纯音频 MP4 → 走音频通道，名字 附件.m4a。"""
+    plugin, mod = _new_plugin("vid1121")
+    p = _mp4_tracks(tmp_path / "noext", [b"soun"], brand=b"mp42", seconds=203.0)
+    seen = {}
+
+    async def fake_video(path, name, **kw):
+        seen["video"] = name
+        return "【视频理解】" + name
+
+    async def fake_audio(path, name, **kw):
+        seen["audio"] = name
+        return "【音频理解】" + name
+
+    monkeypatch.setattr(mod.fr_video, "read_video_to_text", fake_video)
+    monkeypatch.setattr(mod.fr_audio, "read_audio_to_text", fake_audio)
+    try:
+        text = asyncio.run(plugin._parse_to_text(str(p), "附件", []))
+        assert "audio" in seen and "video" not in seen, f"应走音频通道: {seen}"
+        assert seen["audio"] == "附件.m4a"
+        assert text.startswith("【音频理解】")
+    finally:
+        asyncio.run(plugin.on_unload())
+
+
+def test_dispatch_video_mp4_noext_still_video(tmp_path, monkeypatch):
+    """含 vide 轨的无扩展名 MP4 仍走视频（不被轨道复核误伤）。"""
+    plugin, mod = _new_plugin("vid1121v")
+    p = _mp4_tracks(tmp_path / "noext", [b"vide", b"soun"], brand=b"isom")
+    seen = {}
+
+    async def fake_video(path, name, **kw):
+        seen["video"] = name
+        return "【视频理解】" + name
+
+    async def fake_audio(path, name, **kw):
+        seen["audio"] = name
+        return "【音频理解】" + name
+
+    monkeypatch.setattr(mod.fr_video, "read_video_to_text", fake_video)
+    monkeypatch.setattr(mod.fr_audio, "read_audio_to_text", fake_audio)
+    try:
+        asyncio.run(plugin._parse_to_text(str(p), "附件", []))
+        assert seen.get("video") == "附件.mp4"
+        assert "audio" not in seen
+    finally:
+        asyncio.run(plugin.on_unload())

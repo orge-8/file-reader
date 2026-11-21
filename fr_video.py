@@ -118,6 +118,109 @@ def sniff_video_format(head: bytes) -> str:
     return ""
 
 
+def _read_moov_payload(path: str) -> Optional[bytes]:
+    """顺序扫顶层 box 取 moov 载荷（与 _probe_mp4_duration 同口径，不整读文件）。
+
+    moov 元数据通常 <1MB；异常大（>16MB）视为损坏返回 None。读不出返回 None。
+    """
+    try:
+        with open(path, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            pos = 0
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                header = f.read(8)
+                if len(header) < 8:
+                    break
+                size = struct.unpack(">I", header[:4])[0]
+                box_type = header[4:8]
+                header_len = 8
+                if size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    size = struct.unpack(">Q", ext)[0]
+                    header_len = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < header_len:
+                    break
+                if box_type == b"moov":
+                    payload_size = size - header_len
+                    if payload_size > 16 * 1024 * 1024:
+                        return None
+                    return f.read(payload_size)
+                pos += size
+    except (OSError, struct.error) as e:
+        _LOGGER.warning("MP4 moov 读取失败（%s）: %s", path, e)
+    return None
+
+
+def _iter_boxes(payload: bytes):
+    """顺序迭代一段 box 载荷里的 (box_type, body)；size 非法即停止。"""
+    i = 0
+    n = len(payload)
+    while i + 8 <= n:
+        size = struct.unpack(">I", payload[i : i + 4])[0]
+        box_type = payload[i + 4 : i + 8]
+        if size < 8 or i + size > n:
+            break
+        yield box_type, payload[i + 8 : i + size]
+        i += size
+
+
+def probe_media_kind(path: str) -> str:
+    """区分 MP4/MOV 容器里装的是视频还是纯音频（v1.9.2）。
+
+    返回 "video" / "audio" / ""（非 mp4 家族或无法判定）。
+
+    背景（真机 11-21 11:59）：群文件 12.mp3 实为 MP4 容器封装的纯音频，
+    占位名「附件」无扩展名 → 内容嗅探。sniff_video_format 只看 ftyp 品牌，
+    mp42/isom 一律判 mp4，把只有音轨的文件误送进视频理解通道（更贵、语义错）。
+    ftyp 品牌无法区分音/视轨，必须读 moov→trak→mdia→hdlr 的 handler_type：
+    含 vide 轨 → 视频；只有 soun 轨 → 纯音频；**读不到任何轨道 → 回退容器判定
+    （视频）**，保持无轨道信息时的旧行为（合成最小 MP4、moov 损坏等）。
+
+    与 sniff_video_format 的分工：后者只看 16 字节头部判容器（快、无 I/O 全文件），
+    本函数在容器命中 mp4 家族后做一次轨道复核（只读 moov，不整读文件）。
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+    except OSError:
+        return ""
+    if len(head) < 12 or head[4:8] != b"ftyp":
+        return ""  # 非 mp4 家族：avi/mkv/flv 等由 sniff_video_format 处理
+    brand = head[8:12]
+    if brand in (b"M4A ", b"M4B "):
+        return "audio"  # 纯音频品牌，无需读轨道
+    moov = _read_moov_payload(path)
+    if not moov:
+        return "video"  # 读不到 moov：回退容器判定（旧行为）
+    has_video = False
+    has_audio = False
+    for trak_type, trak_body in _iter_boxes(moov):
+        if trak_type != b"trak":
+            continue
+        for mdia_type, mdia_body in _iter_boxes(trak_body):
+            if mdia_type != b"mdia":
+                continue
+            for hdlr_type, hdlr_body in _iter_boxes(mdia_body):
+                if hdlr_type != b"hdlr" or len(hdlr_body) < 12:
+                    continue
+                # hdlr FullBox：version+flags(4) + pre_defined(4) + handler_type(4)
+                handler = hdlr_body[8:12]
+                if handler == b"vide":
+                    has_video = True
+                elif handler == b"soun":
+                    has_audio = True
+    if has_video:
+        return "video"
+    if has_audio:
+        return "audio"
+    return "video"  # moov 里无轨道信息：回退容器判定（旧行为）
+
+
 # ─── 时长探测（纯标准库，不引入 ffmpeg/ffprobe 依赖） ─────────────
 
 

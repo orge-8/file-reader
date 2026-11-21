@@ -355,7 +355,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.9.1", description="配置版本（v1.9.1：1.7.0→1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="1.9.2", description="配置版本（v1.9.2：纯音频 MP4 轨道嗅探修复，无新增配置键，仅版本标记对齐；v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -2219,6 +2219,9 @@ class FileReaderPlugin(MaiBotPlugin):
         if not is_video and not is_audio and not ext:
             # 无扩展名（适配器降级占位名且 napcat 回填失败）：嗅探文件头兜底。
             # 先视频后音频（mp4 家族 ftyp 与 m4a 共享头部，见 fr_video.sniff_video_format）。
+            # v1.9.2：_sniff_video_head 对 mp4/mov 容器会再读 moov 轨道复核，
+            # 纯音频 MP4（只有 soun 轨）返回空 → 落到下面的音频嗅探（m4a），
+            # 不再被 ftyp 品牌（mp42/isom）误判成视频。
             sniffed_video = await asyncio.to_thread(self._sniff_video_head, tmp_path)
             if sniffed_video:
                 is_video = True
@@ -2296,6 +2299,11 @@ class FileReaderPlugin(MaiBotPlugin):
 
         返回的扩展名必须在 VIDEO_EXTENSIONS 内（flv 等明确拒绝的格式
         不在此列，嗅探命中也返回空，让后续分派给准确拒绝原因）。
+
+        v1.9.2：mp4/mov 容器命中后再读 moov 轨道复核——纯音频 MP4（只有 soun 轨、
+        ftyp 却是 mp42/isom）不能判视频，返回空让分派落到音频嗅探（m4a）。
+        真机 11-21：群文件 12.mp3 实为纯音频 MP4，占位名「附件」无扩展名，
+        旧版只看 ftyp 品牌把它误送进视频理解通道。
         """
         try:
             with open(tmp_path, "rb") as f:
@@ -2303,7 +2311,11 @@ class FileReaderPlugin(MaiBotPlugin):
         except OSError:
             return ""
         fmt = fr_video.sniff_video_format(head)
-        return fmt if fmt in fr_video.VIDEO_EXTENSIONS else ""
+        if fmt not in fr_video.VIDEO_EXTENSIONS:
+            return ""
+        if fmt in ("mp4", "mov") and fr_video.probe_media_kind(tmp_path) == "audio":
+            return ""  # 纯音频 MP4：让位给 fr_audio（mp42/isom → m4a）
+        return fmt
 
     def _napcat_ssl_context(self) -> ssl.SSLContext:
         """NapCat urllib SSL 上下文缓存（v1.1.0）：create_default_context 是 ms 级 CPU 调用，
