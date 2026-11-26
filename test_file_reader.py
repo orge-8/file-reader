@@ -581,6 +581,9 @@ async def _test_plugin_hooks() -> None:
     # 关闭开关 → 恢复 ⚠️ 回执（清去重缓存避免 10s 窗口跳过本次）
     plugin.config.reader.silent_errors = False
     plugin._recent_file_keys.clear()
+    # v1.10.0：新增 size 窗口去重层，同一文件重发时也要一并清掉，
+    # 否则第二次会被「同 size 合并」拦下而测不到回执。
+    plugin._recent_size_keys.clear()
     sent1 = len(runner.host.sent_messages)
     await plugin.on_file_message(hook_name="chat.receive.after_process", message=err_degraded)
     await asyncio.sleep(0.3)
@@ -588,8 +591,9 @@ async def _test_plugin_hooks() -> None:
         m for m in runner.host.sent_messages[sent1:]
         if m.get("capability") == "send.text" and str(m.get("stream_id")) == "silent-err"
     ]
-    assert err_replies2 and "不支持" in str(err_replies2[0].get("text", "")), (
-        f"silent_errors=false 应回复不支持的类型: {[str(m.get('text',''))[:40] for m in err_replies2]}"
+    # v1.10.0：图片的拒绝原因已从笼统「不支持的文件类型」改成图片专用提示
+    assert err_replies2 and "图片文件" in str(err_replies2[0].get("text", "")), (
+        f"silent_errors=false 应回复图片专用拒绝原因: {[str(m.get('text',''))[:60] for m in err_replies2]}"
     )
     plugin.config.reader.silent_errors = True  # 恢复默认
     print("[PASS] silent_errors 静默（默认不支持的类型不回执，开关关闭恢复 ⚠️ 提示）")
@@ -1957,6 +1961,261 @@ async def _test_download_redirect_guard() -> None:
         await plugin.on_unload()
 
 
+async def _test_binary_guard_and_image_sniff() -> None:
+    """v1.10.0 三项修复的纯函数级用例。
+
+    1. 图片魔数嗅探：`detect_format` 现在能按内容认出 png/jpeg/gif/bmp/webp。
+       真机 11-26 00:36 日志：群文件上传 png 走到 file 段时名字退化成占位名「附件」
+       （无后缀），旧嗅探不认图片 ⇒ 报「无法识别文件格式」。这条用例锁住该回归。
+    2. 图片准确拒绝原因：`.png` 与无扩展名的 png 都要给「这是图片文件」而不是
+       「不支持的文件类型」。
+    3. `_read_txt` 二进制防护：二进制改名 .txt 必须报错，UTF-16 文本不能被误伤。
+    """
+    import file_parser as fp
+
+    tmpdir = tempfile.mkdtemp(prefix="fr_guard_")
+    try:
+        # ── 1. 图片魔数嗅探（每种格式造最小合法头）
+        samples = {
+            "png": b"\x89PNG\r\n\x1a\n" + b"\x00" * 64,
+            "jpeg": b"\xff\xd8\xff\xe0" + b"\x00" * 64,
+            "gif": b"GIF89a" + b"\x00" * 64,
+            "bmp": b"BM" + b"\x00" * 64,
+            # WebP 必须读满 12 字节：RIFF(4) + 长度(4) + WEBP(4)
+            "webp": b"RIFF" + b"\x24\x00\x00\x00" + b"WEBP" + b"\x00" * 64,
+        }
+        for expected, blob in samples.items():
+            p = os.path.join(tmpdir, f"probe_{expected}.bin")
+            with open(p, "wb") as f:
+                f.write(blob)
+            got, basis = fp.detect_format(p)
+            assert got == expected, f"{expected} 嗅探失败，得到 {got!r}"
+            assert basis == "magic", f"{expected} 依据应为 magic，得到 {basis!r}"
+        print("[PASS] 图片魔数嗅探（png/jpeg/gif/bmp/webp，WebP 需 12 字节）")
+
+        # RIFF 但非 WEBP（如 WAV）不能被认成 webp
+        wav = os.path.join(tmpdir, "fake_wav.bin")
+        with open(wav, "wb") as f:
+            f.write(b"RIFF" + b"\x24\x00\x00\x00" + b"WAVE" + b"\x00" * 64)
+        got, _ = fp.detect_format(wav)
+        assert got != "webp", "RIFF+WAVE 不能被误判为 webp"
+        print("[PASS] WebP 判定不误伤其他 RIFF 容器（WAVE）")
+
+        # ── 2. 图片拒绝原因（扩展名路径 + 无扩展名按内容路径）
+        png_path = os.path.join(tmpdir, "shot.png")
+        with open(png_path, "wb") as f:
+            f.write(samples["png"])
+        try:
+            fp.read_any_file_to_text(png_path, "shot.png")
+            raise AssertionError("png 应被拒绝")
+        except ValueError as e:
+            msg = str(e)
+            assert "图片文件" in msg, f"应给图片专用原因，实际: {msg}"
+            assert "不支持的文件类型" not in msg, f"不应落回笼统原因: {msg}"
+
+        # 占位名「附件」：无扩展名，全靠内容嗅探认回图片
+        placeholder = os.path.join(tmpdir, "attachment_noext")
+        with open(placeholder, "wb") as f:
+            f.write(samples["png"])
+        try:
+            fp.read_any_file_to_text(placeholder, "附件")
+            raise AssertionError("无扩展名 png 应被拒绝")
+        except ValueError as e:
+            msg = str(e)
+            assert "图片文件" in msg, f"占位名 png 应给图片原因（真机形态），实际: {msg}"
+            assert "无法识别文件格式" not in msg, f"不应报「无法识别」，实际: {msg}"
+        print("[PASS] 图片给准确原因（扩展名路径 + 占位名「附件」靠嗅探认回）")
+
+        # ── 3. _read_txt 二进制防护
+        bin_as_txt = os.path.join(tmpdir, "fake.txt")
+        with open(bin_as_txt, "wb") as f:
+            # 非图片魔数的二进制块（模拟被改名的 .exe / 数据库 / 加密包）：
+            # 有意不用 png 头，否则会先被「图片优先」分支拦下，测不到 NUL 防护。
+            f.write(b"\x00\x01\x02\x03" + b"\xde\xad\xbe\xef" * 32 + b"\x00" * 32)
+        try:
+            fp.read_any_file_to_text(bin_as_txt, "fake.txt")
+            raise AssertionError("二进制改名 .txt 应被拒绝")
+        except ValueError as e:
+            assert "二进制" in str(e), f"应报二进制内容，实际: {e}"
+        print("[PASS] 二进制改名 .txt 被拒（latin-1 不再静默吞下乱码）")
+
+        # 二进制被改名为 .png 之外的文本后缀时，先命中的应是图片分支而不是 NUL 分支；
+        # 这里反向确认防御顺序：png 头 + .txt 名 ⇒ 报「图片文件」（语义更准）
+        png_as_txt = os.path.join(tmpdir, "png_named.txt")
+        with open(png_as_txt, "wb") as f:
+            f.write(samples["png"])
+        try:
+            fp.read_any_file_to_text(png_as_txt, "png_named.txt")
+            raise AssertionError("png 改名 .txt 应被拒绝")
+        except ValueError as e:
+            msg = str(e)
+            assert "图片文件" in msg, f"png 改名 .txt 应优先报图片原因，实际: {msg}"
+        print("[PASS] 防御顺序正确（png 头 + .txt 名优先报「图片文件」而非 NUL）")
+
+        # UTF-16 文本含大量 NUL，不能被误伤
+        u16 = os.path.join(tmpdir, "real_utf16.txt")
+        with open(u16, "wb") as f:
+            f.write("这是正常的 UTF-16 中文内容，用于验证不误伤。".encode("utf-16"))
+        got = fp.read_any_file_to_text(u16, "real_utf16.txt")
+        assert "UTF-16" in got and "中文内容" in got, f"UTF-16 文本被误伤: {got[:40]!r}"
+        print("[PASS] UTF-16 文本不被二进制防护误伤")
+
+        # 普通 ASCII/UTF-8 文本照常通过
+        plain = os.path.join(tmpdir, "plain.txt")
+        with open(plain, "w", encoding="utf-8") as f:
+            f.write("正常文本，无 NUL 字节。")
+        assert "正常文本" in fp.read_any_file_to_text(plain, "plain.txt")
+        print("[PASS] 普通文本不受影响（无 NUL 时不触发防护）")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def _test_dual_download_merge() -> None:
+    """v1.10.0：同一文件被下载两遍的合并（真机 11-26 00:36 日志）。
+
+    真机形态：群文件上传产出**两条独立消息**
+      A. 真实 file 段：占位名「附件」、file_id=A、file_size=2199081
+      B. `[文件] xxx.png，大小: 2199081` 降级文本：真名、无 file_id
+    两者的 file_id 与 name 都不同，既有的「按 id 去重」与「(name,size) 身份」双双失效，
+    于是同一个 2.2MB 文件被完整下载、解析、embedding 两遍。
+
+    修复是在**下载之前**按「同 session + 精确字节数 + 3s 窗口」合并。本用例锁住：
+    1. 两条消息只触发一次取字节（下载）；
+    2. 先到的占位名「附件」被后到的真名回填（否则解析器按扩展名分派会拒收）；
+    3. 不同大小 / 不同 session 的同大小文件不会被误合并（功能不能被改坏）。
+    """
+    import hashlib
+
+    from test_runner import PluginTestRunner
+
+    runner = PluginTestRunner(_PLUGIN_DIR)
+    plugin = await runner.setup()
+    await runner.run_lifecycle()
+    # 用例只关心「取字节被调用几次」，不关心回执；静默避免噪声
+    plugin.config.reader.silent_errors = True
+
+    body = ("群公告正文：本周五下午三点召开全员会议，请准时参加。\n" * 2).encode("utf-8")
+    digest = hashlib.sha256(body).hexdigest()
+    size = len(body)
+    calls: list[dict] = []
+    tmpdir = tempfile.mkdtemp(prefix="fr_dual_")
+
+    async def _fake_acquire(fdata, name, max_bytes):  # noqa: ANN001, ARG001
+        # 每次调用都新落一份临时文件（真实实现会把临时文件交给解析层，最后自己删掉）
+        fd, path = tempfile.mkstemp(suffix=".txt", dir=tmpdir)
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        calls.append({"name": name, "fdata": dict(fdata)})
+        return path, None, size, digest
+
+    plugin._acquire_source = _fake_acquire  # type: ignore[method-assign]
+
+    def _msg_real(session_id: str, fid: str, size_hint: int) -> dict:
+        """真实 file 段：占位名「附件」，只有 file_id / file_size。"""
+        return {
+            "session_id": session_id,
+            "processed_plain_text": "",
+            "message_id": f"mid-real-{fid}",
+            "message_info": {
+                "user_info": {"user_id": "10001"},
+                "group_info": {"group_id": "20002"},
+                "additional_config": {},
+            },
+            "raw_message": [
+                {
+                    "type": "file",
+                    "data": {"file_id": fid, "file_size": str(size_hint), "name": "附件"},
+                }
+            ],
+        }
+
+    def _msg_hint(session_id: str, name: str, size_hint: int) -> dict:
+        """降级文本形态：`[文件] 真名，大小: N`（无 file_id，只能按 size 对齐）。"""
+        plain = f"[文件] {name}，大小: {size_hint}"
+        return {
+            "session_id": session_id,
+            "processed_plain_text": plain,
+            "message_id": f"mid-hint-{name}",
+            "message_info": {
+                "user_info": {"user_id": "10001"},
+                "group_info": {"group_id": "20002"},
+                "additional_config": {},
+            },
+            "raw_message": [{"type": "text", "data": {"text": plain}}],
+        }
+
+    try:
+        # ── 1. 双消息同源 → 只取一次字节，且占位名被回填真名
+        sid = "dual-merge-session"
+        # 两次 hook 都不含 await 挂起点，后台任务要等到下面的 sleep 才被调度；
+        # 因此回填一定发生在 _handle_file 读取 name 之前（顺序确定，不是运气）。
+        await plugin.on_file_message(
+            hook_name="chat.receive.after_process", message=_msg_real(sid, "fid-A", size)
+        )
+        await plugin.on_file_message(
+            hook_name="chat.receive.after_process",
+            message=_msg_hint(sid, "群公告.txt", size),
+        )
+        await asyncio.sleep(0.5)
+        assert len(calls) == 1, (
+            f"同 session 同字节数的两条消息应合并为一次取字节，实际 {len(calls)} 次: "
+            f"{[c['name'] for c in calls]}"
+        )
+        assert calls[0]["name"] == "群公告.txt", (
+            f"占位名「附件」应被后到消息的真名回填，实际 {calls[0]['name']!r}"
+        )
+        print(f"[PASS] 双下载合并：两条同源消息只取一次字节，占位名回填为 {calls[0]['name']!r}")
+
+        # ── 2. 反向顺序（真名先到、占位后到）同样只取一次
+        sid2 = "dual-merge-session-rev"
+        calls.clear()
+        await plugin.on_file_message(
+            hook_name="chat.receive.after_process",
+            message=_msg_hint(sid2, "公告二.txt", size),
+        )
+        await plugin.on_file_message(
+            hook_name="chat.receive.after_process", message=_msg_real(sid2, "fid-B", size)
+        )
+        await asyncio.sleep(0.5)
+        assert len(calls) == 1, f"反向顺序也应合并，实际 {len(calls)} 次"
+        assert calls[0]["name"] == "公告二.txt", f"真名不应被占位名覆盖: {calls[0]['name']!r}"
+        print("[PASS] 反向顺序（真名先到）同样合并，且真名不被占位名覆盖")
+
+        # ── 3. 不同大小 → 不合并（不能把「同 session 的两个文件」误当重复）
+        sid3 = "dual-merge-distinct"
+        calls.clear()
+        await plugin.on_file_message(
+            hook_name="chat.receive.after_process", message=_msg_real(sid3, "fid-C", size)
+        )
+        await plugin.on_file_message(
+            hook_name="chat.receive.after_process",
+            message=_msg_hint(sid3, "另一份.txt", size + 1),
+        )
+        await asyncio.sleep(0.6)
+        assert len(calls) == 2, f"字节数不同应是两个文件，实际 {len(calls)} 次取字节"
+        print("[PASS] 字节数不同不合并（同会话连发两个不同文件仍各自处理）")
+
+        # ── 4. 跨 session 的同大小文件不被合并（窗口键含 session_id）
+        sid4, sid5 = "dual-merge-x", "dual-merge-y"
+        calls.clear()
+        await plugin.on_file_message(
+            hook_name="chat.receive.after_process", message=_msg_real(sid4, "fid-D", size)
+        )
+        await plugin.on_file_message(
+            hook_name="chat.receive.after_process",
+            message=_msg_hint(sid5, "别处同名.txt", size),
+        )
+        await asyncio.sleep(0.6)
+        assert len(calls) == 2, f"跨 session 不应合并，实际 {len(calls)} 次取字节"
+        print("[PASS] 跨会话同大小不合并（去重键严格带 session_id）")
+    finally:
+        try:
+            await plugin.on_unload()
+        except Exception:  # noqa: BLE001
+            pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 async def _run() -> int:
     try:
         await _test_modules()
@@ -1966,6 +2225,10 @@ async def _run() -> int:
         await _test_plugin_hooks()
         print()
         await _test_download_redirect_guard()
+        print()
+        await _test_binary_guard_and_image_sniff()
+        print()
+        await _test_dual_download_merge()
         print("\n全部通过 ✓")
         return 0
     except AssertionError as e:

@@ -742,19 +742,36 @@ def _read_xls(path: str) -> str:
 def detect_format(path: str) -> tuple[str, str]:
     """内容嗅探：返回 `(格式名, 依据)`，无法识别返回 `("", "")`。
 
-    安全性：只读文件头 8 字节与 ZIP 的**中央目录**，最多额外读 `mimetype`
+    安全性：只读文件头 12 字节与 ZIP 的**中央目录**，最多额外读 `mimetype`
     （一个几十字节的小文件），绝不解压正文。
+
+    v1.10.0：读取长度 8→12 字节并新增图片魔数。真机 11-26 00:36 日志：
+    群文件上传的 png 走到 file 段时，扩展名可能退化成占位名「附件」（无后缀），
+    旧版嗅探不认图片 ⇒ 报「无法识别文件格式」。加魔数后可按内容认回图片。
+    12 字节是 WebP 的要求（`RIFF` + 4 字节长度 + `WEBP` 共 12 字节），
+    PNG(8)/JPEG(3)/GIF(6)/BMP(2) 均在此范围内，读取成本不变。
     """
     try:
         with open(path, "rb") as f:
-            head = f.read(8)
+            head = f.read(12)
     except OSError:
         return "", ""
+    # 图片魔数（v1.10.0）：只判类型，不做解码
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png", "magic"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg", "magic"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif", "magic"
+    if head.startswith(b"BM"):
+        return "bmp", "magic"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "webp", "magic"
     if head.startswith(b"%PDF-"):
         return "pdf", "magic"
     if head.startswith(b"{\\rtf"):
         return "rtf", "magic"
-    if head == _OLE_MAGIC:
+    if head[:8] == _OLE_MAGIC:
         return "ole", "magic"
     if head.startswith(b"PK\x03\x04"):
         import zipfile
@@ -789,6 +806,16 @@ def detect_format(path: str) -> tuple[str, str]:
     return "", ""
 
 
+#: v1.10.0：图片扩展名。走 file 段送来的图片不解析内容——
+#: 真机 11-26 00:36 日志：群文件上传 png 一句「不支持的文件类型: .png」，
+#: 用户看不懂。这里只用于给**准确原因**，与「不识别独立图片消息」的设计一致。
+IMAGE_EXTENSIONS: frozenset = frozenset({"png", "jpg", "jpeg", "gif", "webp", "bmp"})
+
+_IMAGE_REJECT_REASON = (
+    "这是图片文件，本插件只读文档/表格/代码等文本类内容；"
+    "图片请直接在聊天框发送（走宿主视觉识别），或把图放进 docx/pdf 后重发"
+)
+
 # 识别但没有（或不值得）解析器的格式：给出**准确原因**而不是乱码
 RECOGNIZED_UNSUPPORTED: dict[str, str] = {
     "rtf": "RTF 暂不支持（读出来是控制字乱码），请另存为 .docx 或 .txt 后重发",
@@ -798,6 +825,8 @@ RECOGNIZED_UNSUPPORTED: dict[str, str] = {
     # 注意 "ts" 与 TypeScript 冲突：同步入口的 ts 仍按文本解析（见 read_any_file_to_text
     # 的豁免），这里只供视频分派与提示文案使用。
     **{k: v for k, v in VIDEO_RECOGNIZED_UNSUPPORTED.items() if k != "ts"},
+    # v1.10.0：图片给准确原因（真机 11-26 00:36：png 被拒只说「不支持的文件类型」）
+    **{ext: _IMAGE_REJECT_REASON for ext in IMAGE_EXTENSIONS},
 }
 
 #: v1.5.0：音频扩展名由插件侧异步分派（fr_audio.read_audio_to_text，需要网络调用），
@@ -900,12 +929,44 @@ def _read_pptx(path: str) -> str:
     return _parse_office(_pptx_from_zip, Presentation if Presentation is not None else None, "pptx", path)
 
 
+def _looks_like_utf16_32(raw: bytes) -> bool:
+    """判断字节流是否像 UTF-16/32 文本（v1.10.0）。
+
+    这类编码天然含大量 NUL，不能靠「有 NUL 就是二进制」判死。三条依据：
+    1. **BOM**：UTF-16/32 的 BOM 是最强信号，命中即可放行；
+    2. **无 chardet 时的 NUL 分布**：正规 UTF-16LE 里，`raw[1::2]` 几乎全为 0；
+       UTF-16BE 则 `raw[0::2]` 几乎全为 0。用「奇数位/偶数位 NUL 占比 > 0.6」
+       作为判据，二进制文件的 NUL 分布通常无明显奇偶规律。
+    chardet 可用时优先信它的判定（`_read_txt` 里已单独判断）。
+    """
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return True  # UTF-32 BOM
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True  # UTF-16 BOM
+    head = raw[:4096]
+    if len(head) < 8:
+        return False
+    even = head[0::2]
+    odd = head[1::2]
+    odd_nul = odd.count(0) / max(len(odd), 1)
+    even_nul = even.count(0) / max(len(even), 1)
+    return odd_nul > 0.6 or even_nul > 0.6
+
+
 def _read_txt(path: str) -> str:
     """纯文本读取（v1.4.0 提速）：UTF-8 快路径 + chardet 只探前 64KB。
 
     旧版对**全量字节**跑 `chardet.detect`——50MB 的日志光探测就要几秒，
     而这批文件占实际使用量的绝大多数。现在绝大多数文件（UTF-8）
     连一次探测都不做；只有解码失败才探测，且只探头部 64KB。
+
+    v1.10.0：新增二进制防护。`latin-1` 能解码任意字节序列，旧版兜底链让
+    任何二进制文件改名成 .txt 都「成功」解析成乱码并入库污染检索，且不报错。
+    宿主 `files_read_text` 有同样的 NUL 检查，这里对齐。
+
+    UTF-16/32 文本天然含大量 NUL，三条放行依据：chardet 判定、BOM、
+    奇偶位 NUL 分布（见 `_looks_like_utf16_32`）。软依赖 chardet 缺失时
+    仍靠后两条兜住，不会把正常的 UTF-16 文件当成二进制拒掉。
     """
     with open(path, "rb") as f:
         raw = f.read()
@@ -918,7 +979,16 @@ def _read_txt(path: str) -> str:
         det = chardet.detect(raw[:65536])  # ② 只探前 64KB，成本恒定
         if det and det.get("encoding") and det.get("confidence", 0) > 0.5:
             encoding = det["encoding"]
-    for enc in (encoding, "utf-8", "gbk", "gb18030", "latin-1"):  # ③ 兜底链不变
+    # ③ v1.10.0 二进制防护：NUL 出现在非 UTF-16/32 语境下即为二进制
+    if b"\x00" in raw[:8192]:
+        enc_key = (encoding or "").lower().replace("-", "").replace("_", "")
+        is_utf16_32 = enc_key.startswith(("utf16", "utf32")) or _looks_like_utf16_32(raw)
+        if not is_utf16_32:
+            raise ValueError(
+                f"文件包含二进制内容（NUL 字节），不是文本文件；"
+                f"疑似二进制被改名为文本后缀（探测编码 {encoding or '未知'}）"
+            )
+    for enc in (encoding, "utf-8", "utf-16", "gbk", "gb18030", "latin-1"):  # ④ 兜底链（v1.10.0 补 utf-16）
         try:
             return raw.decode(enc)
         except (UnicodeDecodeError, LookupError):
@@ -1063,6 +1133,12 @@ def read_any_file_to_text(file_path: str, file_name: str = "") -> str:
             f"这是旧版二进制 Office 格式（doc/xls/ppt），本插件无法直接解析，"
             f"请另存为 docx/xlsx/pptx 后重发（{name}）"
         )
+
+    # v1.10.0：图片优先按内容判定（覆盖扩展名退化成占位名「附件」的真机形态）。
+    # 放在 ② 之前，否则无名 png 会先落进「无法识别文件格式」分支。
+    _img_ext = ext if ext in IMAGE_EXTENSIONS else (sniffed if sniffed in IMAGE_EXTENSIONS else "")
+    if _img_ext:
+        raise ValueError(f"{_IMAGE_REJECT_REASON}（{name}）")
 
     # ② 扩展名不可信（转发/改名/无扩展名）时以内容嗅探为准
     if not ext:

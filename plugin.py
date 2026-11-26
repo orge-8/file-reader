@@ -355,7 +355,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.9.2", description="配置版本（v1.9.2：纯音频 MP4 轨道嗅探修复，无新增配置键，仅版本标记对齐；v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="1.10.0", description="配置版本（v1.10.0：图片识别与二进制防护，无新增配置键，仅版本标记对齐；v1.9.2：纯音频 MP4 轨道嗅探修复；v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -692,6 +692,11 @@ class FileReaderPlugin(MaiBotPlugin):
         self._embedding_err = ""
         # 双 hook（before/after）去重：key = f"{session_id}:{file_id 或 file_name}" -> 上次处理时刻
         self._recent_file_keys: dict[str, float] = {}
+        # v1.10.0：同 session 同字节数的短窗口去重（真机 11-26 00:36：同一 png 被下载两遍）。
+        # 群文件上传的「真实 file 段」与「[事件-群文件上传] 通知」是两条独立消息，
+        # file_id 与 name 都不同，只有精确 size 一致 —— 用它在下游下载前合并。
+        # 值存 (登记时刻, fdata)，后到者若名字更完整可回填给先到者。
+        self._recent_size_keys: dict[str, tuple[float, dict[str, Any]]] = {}
         # v1.3.9：正在解析/向量化的文件（token -> {session_id, name, started_at}），
         # 只用于向 Planner 公告状态。长解析期间 store 里没有任何文件，Planner 只能靠猜，
         # 真机 11-03 的情况就是它直接断言「群文件我这边读不到」。有这条状态它能知道
@@ -1222,11 +1227,46 @@ class FileReaderPlugin(MaiBotPlugin):
             last = self._recent_file_keys.get(key, 0.0)
             if now - last < 10.0:
                 continue
+            # v1.10.0：大小 + 短窗口去重（真机 11-26 00:36 日志：同一 2.2MB png 被下载两遍）。
+            # 群文件上传会产出两条**独立消息**：一条真实 file 段（占位名「附件」、file_id=A），
+            # 一条 `[事件-群文件上传]` 通知（真名 x.png、file_id=B）。两者 file_id 不同，
+            # 上面按 id 的去重必然漏；而 `_file_identity` 的 (name,size) 兜底也因名字不同而失效。
+            # 唯一在**下载前**就能对齐的稳定线索是精确字节数：同一 session 内若已有同 size
+            # 文件在 3 秒窗口内登记过，视为同一文件，跳过。（不同文件碰巧同字节数的概率极低，
+            # 且窗口远小于正常连发间隔，即使误合并也只损失一次解析、不会丢内容。）
+            size_key = ""
+            try:
+                size_val = int(fdata.get("size_hint") or 0)
+            except (TypeError, ValueError):
+                size_val = 0
+            if size_val > 0:
+                size_key = f"{session_id}|sz:{size_val}"
+                prev = self._recent_size_keys.get(size_key)
+                if prev is not None and now - prev[0] < 3.0:
+                    # 名字更完整的一方（有扩展名）回填给先到者：先到的常是占位名「附件」，
+                    # 后到的 `[事件-群文件上传]` 通知才带真名。这样保住真名再合并下载。
+                    prev_fdata = prev[1]
+                    my_ext = get_extension(str(fdata.get("name", "")))
+                    prev_ext = get_extension(str(prev_fdata.get("name", "")))
+                    if my_ext and not prev_ext:
+                        prev_fdata["name"] = str(fdata.get("name", ""))
+                        self.ctx.logger.info(
+                            "同源文件真名回填: %r（%.1fs 前同 size 消息的占位名已被替换）",
+                            fdata.get("name"), now - prev[0],
+                        )
+                    self.ctx.logger.info(
+                        "文件 %s 与 %.1fs 内同大小的另一条消息同源（%d 字节），合并为一次处理",
+                        str(fdata.get("name", "")), now - prev[0], size_val,
+                    )
+                    continue
+                self._recent_size_keys[size_key] = (now, fdata)
             self._recent_file_keys[key] = now
             to_handle.append(fdata)
         # 顺带清理过期键
         if len(self._recent_file_keys) > 64:
             self._recent_file_keys = {k: v for k, v in self._recent_file_keys.items() if now - v < 60.0}
+        if len(self._recent_size_keys) > 64:
+            self._recent_size_keys = {k: v for k, v in self._recent_size_keys.items() if now - v[0] < 60.0}
 
         # v1.7.0：适配器解析文件 URL 需要 user_id / group_id 上下文，先补给每个 fdata
         msg_ctx = self._message_context(message, kwargs)
