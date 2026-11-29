@@ -367,7 +367,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.11.1", description="配置版本（v1.11.1：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="1.11.2", description="配置版本（v1.11.2：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -4060,20 +4060,21 @@ class FileReaderPlugin(MaiBotPlugin):
             return bool(self._hybrid_override)
         return bool(self.config.reader.hybrid_retrieve_enabled)
 
-    @staticmethod
-    def _collect_user_queries(items: list, limit: int = 2) -> list[str]:
-        """按时间顺序取最近 N 条用户文本（用于追问改写）。"""
+    @classmethod
+    def _collect_user_queries(cls, items: list, limit: int = 2) -> list[str]:
+        """按时间顺序取最近 N 条用户正文（用于追问改写）。
+
+        v1.11.2：与 `_extract_last_user_query` 一样改为「拼全部段 + 剥 `<message …>` 头」。
+        否则追问改写会把上一轮的 `<message …>` 头拼进新 query，越拼越没语义。
+        """
         out: list[str] = []
         for item in reversed(items or []):
             if not isinstance(item, dict):
                 continue
             if item.get("item_type") in ("UserMessageItem", "user"):
-                for p in item.get("parts") or []:
-                    if isinstance(p, dict) and p.get("type") == "text":
-                        t = str(p.get("text", "")).strip()
-                        if t:
-                            out.append(t)
-                        break
+                text = cls._user_text_of(item)
+                if text:
+                    out.append(text)
             if len(out) >= limit:
                 break
         out.reverse()
@@ -4401,16 +4402,22 @@ class FileReaderPlugin(MaiBotPlugin):
                 self._touch_injected(vs, list(vs.files.keys()), session_id, "direct-inject")
                 return self._inject_items(items, kwargs, inject_text, kind="direct")
 
-            # 用最近一条用户消息做查询（简化：取最后一条 user item 的文本）
+            # 用最近一条用户消息做查询（v1.11.2：拼全部文本段并剥掉 `<message …>` 头）
             raw_query = self._extract_last_user_query(items)
-            # v1.11.1：文件就绪唤醒轮的特殊处理。真机 11-29 14:32 证据：
-            # 插件用 maisaka.proactive.trigger 唤醒 Planner 后，本轮最后一条 user item
-            # 就是那段 `<plugin_proactive_task …>插件请求你主动处理一轮聊天…` 元指令。
-            # 拿它去 embed 一份 16 万字的文档几乎必然无命中，而无命中就不注入
-            # （v1.3.0 的决策），于是模型手上什么都没有，只能回「你想让我拿它做什么」。
-            # 这里改用概览兜底：至少让它知道文件多大、段数、以及概要（就绪时）。
-            if raw_query and self._is_file_ready_proactive(raw_query):
-                self.ctx.logger.info("文件就绪唤醒轮：注入文件概览代替检索（避免拿元指令当查询）")
+            # 两类「本轮没有真实提问」的形态，都改用文件概览兜底：
+            #   1. v1.11.1：插件 proactive 唤醒轮，最后一条 user item 是
+            #      `<plugin_proactive_task …>插件请求你主动处理一轮聊天…` 元指令；
+            #   2. v1.11.2：用户只发了文件、还没说要干什么，最后一条 user item 是
+            #      `[文件] 附件，大小: N` 占位文本（真机 11-29 15:38 就是这一种）。
+            # 两种文本拿去 embed 一份 16 万字的文档都几乎必然无命中，而无命中就不注入
+            # （v1.3.0 的决策），于是模型手上什么都没有，只能回「你到底想让我从里面找啥」。
+            if raw_query and (
+                self._is_file_ready_proactive(raw_query)
+                or self._is_file_placeholder_query(raw_query)
+            ):
+                self.ctx.logger.info(
+                    "仅文件消息/唤醒轮：注入文件概览代替检索（避免拿占位文本或元指令当查询）"
+                )
                 return self._inject_items(
                     items, kwargs, self._build_ready_overview(vs), kind="ready-overview"
                 )
@@ -4492,19 +4499,52 @@ class FileReaderPlugin(MaiBotPlugin):
                 texts.append(str(p.get("text", "")))
         return " ".join(texts)
 
-    @staticmethod
-    def _extract_last_user_query(items: list[Any]) -> str:
-        for item in reversed(items):
+    #: v1.11.2：宿主把一条消息序列化成「`<message msg_id=… user=…>` 头 + 正文」，
+    #: 文件消息更狠——正文被拆成独立段，整条 item 长这样（真机 11-29 15:38 记录）：
+    #:     parts[0] = "<message msg_id=\"1760538762\" time=\"15:38:08\" user=\"用户B\">\n"
+    #:     parts[1] = "[文件] 附件，大小: 1190685"
+    #: 旧版只取第一个非空 text part ⇒ 检索 query 变成那个头，零语义。
+    _RE_MESSAGE_HEADER = re.compile(r"^<message\b[^>]*>\s*", re.IGNORECASE)
+
+    #: v1.11.2：整条消息只有一个文件占位文本（用户发了文件但还没提问）。
+    #: 带正文的形态不匹配（`[文件] x.pdf，大小: 1 帮我总结` 要照常检索）。
+    _RE_FILE_PLACEHOLDER_ONLY = re.compile(
+        r"^\[(?:文件|视频|音频|图片|附件|unsupported)\]"
+        r"(?:\s*文件:)?\s*[^，,]{0,120}"
+        r"(?:，\s*大小:\s*\d+)?\s*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _user_text_of(cls, item: Any) -> str:
+        """把一条 user item 的全部文本段拼成正文，并剥掉宿主加的 `<message …>` 头。"""
+        if not isinstance(item, dict):
+            return ""
+        texts = [
+            str(p.get("text", ""))
+            for p in (item.get("parts") or [])
+            if isinstance(p, dict) and p.get("type") == "text"
+        ]
+        joined = "\n".join(t for t in texts if t.strip()).strip()
+        return cls._RE_MESSAGE_HEADER.sub("", joined).strip()
+
+    @classmethod
+    def _extract_last_user_query(cls, items: list[Any]) -> str:
+        """取最后一条用户消息的正文（v1.11.2：拼全部段并剥 `<message …>` 头）。"""
+        for item in reversed(items or []):
             if not isinstance(item, dict):
                 continue
             if item.get("item_type") in ("UserMessageItem", "user"):
-                parts = item.get("parts") or []
-                for p in parts:
-                    if isinstance(p, dict) and p.get("type") == "text":
-                        t = str(p.get("text", "")).strip()
-                        if t:
-                            return t
+                text = cls._user_text_of(item)
+                if text:
+                    return text
         return ""
+
+    @classmethod
+    def _is_file_placeholder_query(cls, text: str) -> bool:
+        """整条消息只是一个文件占位文本（用户发了文件，还没说要干什么）。"""
+        t = str(text or "").strip()
+        return bool(t) and bool(cls._RE_FILE_PLACEHOLDER_ONLY.match(t))
 
     @staticmethod
     def _is_file_ready_proactive(text: str) -> bool:
