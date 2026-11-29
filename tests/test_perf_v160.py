@@ -152,11 +152,18 @@ def test_gzip_decompressed_limit(monkeypatch, tmp_path):
 
 
 def test_non_pdf_text_limit(monkeypatch, tmp_path):
+    """v1.11.5：超上限从「拒绝」改为「截断并说明」。
+
+    v1.6.0 的原意是「不能把读了一半当成全文」，截断+正文末尾标记同样满足这条，
+    而且不至于让 256 万字的文件一个字都拿不到（真机 11-29 17:12）。
+    """
     p = tmp_path / "big.txt"
     p.write_text("中" * 200, encoding="utf-8")
     monkeypatch.setattr(file_parser, "_MAX_TEXT_CHARS", 50)
-    with pytest.raises(RuntimeError, match="parsed_text_max_chars"):
-        file_parser.read_any_file_to_text(str(p), "big.txt")
+    text = file_parser.read_any_file_to_text(str(p), "big.txt")
+    assert text.startswith("中" * 50)
+    assert "[内容已截断]" in text
+    assert "parsed_text_max_chars" in text
 
 
 def test_pdf_uses_page_limit_not_text_limit(monkeypatch, tmp_path):

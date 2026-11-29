@@ -178,10 +178,20 @@ def test_notice_logged_only_once():
 
 
 def test_config_version_tracks_manifest():
-    """仓库守卫：config_version 必须等于 manifest.version。"""
+    """仓库守卫：config_version 必须等于 manifest.version。
+
+    比对 manifest 而不是写死字面量：写死的话每次 bump 都要改测试，
+    改着改着就变成「为了让测试过而改测试」，反而失去守卫意义。
+    """
+    import json
+
+    manifest = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
     plugin, mod, _ = _new_plugin("fr_v1114_ver")
     try:
         cfg = mod.FileReaderConfig()
-        assert cfg.plugin.config_version == "1.11.4", cfg.plugin.config_version
+        assert cfg.plugin.config_version == manifest["version"], (
+            cfg.plugin.config_version,
+            manifest["version"],
+        )
     finally:
         asyncio.run(plugin.on_unload())

@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import codecs
 import csv as _csv_mod
 import io
 import logging
@@ -1094,9 +1095,53 @@ def _read_xls(path: str) -> str:
     raise RuntimeError("无法解析 .xls：不是有效的 Excel 包，建议另存为 .xlsx / .csv 后重发")
 
 
+#: v1.11.5：文本嗅探读取的字节数。16KB 足以让控制字符占比稳定，成本可忽略。
+_TEXT_SNIFF_BYTES = 16384
+#: 控制字符（\x00-\x1f 中除 \t\n\r 外）占比上限。正常文本里几乎不出现，二进制则满地都是。
+_TEXT_SNIFF_MAX_CTRL = 0.01
+
+
+def sniff_text_encoding(path: str) -> str:
+    """判断无扩展名文件是否是**可读文本**，返回编码名；不是文本返回 `""`。
+
+    真机 11-29 17:12：7.4MB 的《当茉莉花开时》被 QQ 抹成无扩展名的「附件」，
+    它是合法 UTF-8 纯文本（2,562,228 字符、0 个控制字符），却因为**纯文本没有
+    魔数**而被 `detect_format` 判成「无法识别文件格式」，用户只看到「打不开」。
+
+    为什么不用魔数：文本格式没有稳定魔数，只能按「能不能解码 + 像不像人写的东西」判。
+    判定顺序 UTF-8 → GBK（中文老文件多是 GBK），两者都不成立才认作非文本。
+
+    为什么用增量解码器：前 16KB 的截断点常落在多字节字符中间，`bytes.decode` 会
+    因此抛 UnicodeDecodeError，把一份正常文本误判成二进制。增量解码器（final=False）
+    把残缺的尾部字节留在缓冲区，不抛错——这正是它比手工回退末 1~3 字节更稳的地方。
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(_TEXT_SNIFF_BYTES)
+    except OSError:
+        return ""
+    if not head:
+        return ""
+    # NUL 是二进制最强的信号：文本文件不会出现裸 0x00（UTF-16 除外，那种按文本处理也没用）
+    if b"\x00" in head:
+        return ""
+    for enc in ("utf-8", "gbk"):
+        dec = codecs.getincrementaldecoder(enc)(errors="strict")
+        try:
+            text = dec.decode(head, False)
+        except UnicodeDecodeError:
+            continue
+        if not text:
+            continue
+        ctrl = sum(1 for ch in text if ch < " " and ch not in "\t\n\r")
+        if ctrl / len(text) > _TEXT_SNIFF_MAX_CTRL:
+            continue
+        return enc
+    return ""
+
+
 def detect_format(path: str) -> tuple[str, str]:
     """内容嗅探：返回 `(格式名, 依据)`，无法识别返回 `("", "")`。
-
     安全性：只读文件头 12 字节与 ZIP 的**中央目录**，最多额外读 `mimetype`
     （一个几十字节的小文件），绝不解压正文。
 
@@ -1647,7 +1692,15 @@ def read_any_file_to_text(file_path: str, file_name: str = "") -> str:
         if sniffed and sniffed in SUPPORTED_EXTENSIONS:
             ext = sniffed
         else:
-            raise ValueError(f"无法识别文件格式（无扩展名且内容嗅探未命中）：{name}")
+            # v1.11.5：纯文本没有魔数，`detect_format` 认不出来。真机 11-29 17:12
+            # 那份 7.4MB 的《当茉莉花开时》就是这样被判成「无法识别文件格式」的
+            # ——内容完全正常，只是 QQ 把文件名抹成了「附件」。这里补一次文本嗅探。
+            enc = sniff_text_encoding(str(path))
+            if enc:
+                ext = "txt"
+                _note(None, f"无扩展名，按内容判定为 {enc.upper()} 纯文本并解析")
+            else:
+                raise ValueError(f"无法识别文件格式（无扩展名且内容嗅探未命中）：{name}")
     elif sniffed and sniffed in SUPPORTED_EXTENSIONS and sniffed != ext:
         _LOGGER.info(
             "扩展名 .%s 与内容嗅探 %s(%s) 冲突，以内容为准: %s", ext, sniffed, basis, name
@@ -1659,11 +1712,28 @@ def read_any_file_to_text(file_path: str, file_name: str = "") -> str:
         raise ValueError(f"不支持的文件类型: .{ext or '(无扩展名)'}")
 
     text = handler(str(path))
-    # v1.6.0：PDF 继续按页数截断；其余格式超预算明确拒绝，避免“读了一半却当全文”。
+    # v1.6.0 原本是「超上限明确拒绝」，为的是不让人把读了一半当全文。
+    # v1.11.5 改为**截断 + 明说**：拒绝的代价是整份 256 万字连一个字都拿不到，
+    # 而截断能拿到前 200 万（78%），前提是正文末尾和解析提示都写清「后面没读」。
+    # 这与 v1.11.3 扫描件「共 166 页 / 只识别 8 页」的处理方式同源：宁可少读，不可假称读完。
     if ext != "pdf" and _MAX_TEXT_CHARS and len(text) > _MAX_TEXT_CHARS:
-        raise RuntimeError(
-            f"解析文本 {len(text)} 字符，超过上限 {_MAX_TEXT_CHARS} 字符"
-            "（reader.parsed_text_max_chars）；请拆分文件或调高该上限"
+        total = len(text)
+        kept = text[:_MAX_TEXT_CHARS]
+        # 尽量切在行边界，避免把最后一句话劈成半个词（只在前 200 字符内回退）
+        # 必须显式要求 cut > 0：rfind 找不到换行时返回 -1，而 -1 会通过「靠近末尾」
+        # 那个比较（-1 >= cap-200 恒真），跟着 kept[:cut] 就白砍掉最后一个字。
+        cut = kept.rfind("\n")
+        if cut > 0 and cut >= _MAX_TEXT_CHARS - 200:
+            kept = kept[:cut]
+        _note(
+            None,
+            f"原文 {total} 字符，超过上限 {_MAX_TEXT_CHARS}"
+            f"（reader.parsed_text_max_chars），只读到前 {len(kept)} 字符",
+        )
+        return kept + (
+            f"\n\n[内容已截断] 原文共 {total} 字符，这里只有前 {len(kept)} 字符"
+            f"（上限 reader.parsed_text_max_chars={_MAX_TEXT_CHARS}），**其余内容没有读到**。"
+            "涉及后段内容的问题请如实说明这一点，不要把这里当成全文。"
         )
     return text
 
