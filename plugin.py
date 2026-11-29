@@ -70,6 +70,7 @@ from file_parser import (  # noqa: E402
     read_any_file_to_text,
     set_parse_limits,
     set_pdf_max_pages,
+    set_pdf_scan_image_limit,
 )
 from lexical_index import apply_relevance_gate, rrf_fuse  # noqa: E402
 import lexical_index  # noqa: E402  # v1.10.0：分词模式与 jieba 预热需要模块级访问
@@ -367,7 +368,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.11.2", description="配置版本（v1.11.2：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="1.11.3", description="配置版本（v1.11.3：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复占位名「附件」互相覆盖丢内容、扫描件 PDF 渲染前按图片上限截断并如实报告页数。v1.11.2：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -1070,7 +1071,12 @@ class FileReaderPlugin(MaiBotPlugin):
         self._apply_image_config()
 
     def _apply_image_config(self) -> None:
-        """同步图片通道的日预算上限（v1.10.0）。
+        """同步图片通道的日预算上限与扫描件渲染页数上限（v1.10.0 / v1.11.3）。
+
+        v1.11.3：扫描件 PDF 的渲染页数跟随 `[image].max_images_per_file`。
+        真机 11-29 16:11——166 页扫描件把 166 页全渲染成 PNG（解析 27.39s），
+        最后只有 8 张被送 VLM，其余 158 张丢弃。把上限提前到渲染阶段，
+        既省掉无效渲染，也让日志能如实报「识别了几页」。
 
         只改 `limit`，**不动 `_used`**：热重载不该把今天已经花掉的张数抹掉，
         否则改一次配置就能绕过预算。跨天清零已由 `ImageBudget._roll()` 负责。
@@ -1081,6 +1087,10 @@ class FileReaderPlugin(MaiBotPlugin):
         依赖「每条路径都记得调同步」迟早会漂移——漂移的表现是「预算设了 30
         却花了 300」，而且不报错。对齐一次是几次属性赋值，成本可忽略。
         """
+        try:
+            set_pdf_scan_image_limit(int(self.config.image.max_images_per_file or 0))
+        except (TypeError, ValueError):
+            set_pdf_scan_image_limit(0)
         try:
             limit = max(0, int(self.config.image.daily_budget or 0))
         except (TypeError, ValueError):
@@ -2375,6 +2385,9 @@ class FileReaderPlugin(MaiBotPlugin):
             # 向量化 + 入库。v1.6.0：全局核心数据预算 + 全局词法额度同时约束；
             # 预算不足时 VectorStore 在提交前抛错，旧 entry 保持不变。
             vs = self._get_vs(session_id, conversation_id)
+            # v1.11.3：占位名去冲突（必须在 add_file 之前）。
+            name = self._dedupe_placeholder_name(vs, name, digest)
+            parse_record["name"] = name  # 公告/回执跟着显示实际入库名
             store_key = (session_id, conversation_id)
             other_bytes = self._store.total_estimated_bytes(exclude=store_key)
             budget_mb = max(0, int(self.config.reader.data_budget_mb or 0))
@@ -2612,6 +2625,38 @@ class FileReaderPlugin(MaiBotPlugin):
             self.ctx.logger.warning(
                 "入库完成唤醒 Planner 失败（不影响入库）：%s: %s", type(e).__name__, e
             )
+
+    #: v1.11.3：适配器给「无后缀 / 无法识别」附件统一填的占位名。
+    #: 对这些名字，「同名」不代表「同一个文件」，入库键不能直接沿用。
+    _PLACEHOLDER_FILE_NAMES = frozenset(
+        {"", "附件", "unsupported", "未命名", "unnamed_file", "文件"}
+    )
+
+    @classmethod
+    def _dedupe_placeholder_name(cls, vs: Any, name: str, digest: str) -> str:
+        """占位名与已入库文件撞名时，追加内容指纹避免互相覆盖（v1.11.3）。
+
+        真机 11-29 16:02/16:11 连续两次发「附件」：先是 16 万字的《业余无线电手册》
+        （204 块），再是一份 166 页扫描件（3 块）。`vector_store` 的
+        `self._files[file_name] = entry` 是刻意的「同名替换」，于是**前一份手册被整份顶掉**，
+        之后 search_file 只返回 1797 字，模型的 reasoning 里直接写出
+        「这跟《业余无线电手册》对不上」。
+
+        规则：只在「占位名 + 该名已存在」时改名，追加 `·<sha256 前 6 位>`。
+        - 真名（`报告.pdf`）永不改动；
+        - 同一份文件重发会在更早的 sha256 缓存分支直接返回，不会走到这里；
+        - 追加的是**内容**指纹，所以「名字不同但内容相同」仍可能各存一份（可接受）。
+        """
+        base = str(name or "").strip()
+        if base.lower() not in {n.lower() for n in cls._PLACEHOLDER_FILE_NAMES}:
+            return name
+        files = getattr(vs, "files", None) or {}
+        if base not in files:
+            return name
+        suffix = str(digest or "")[:6]
+        if not suffix:
+            return name
+        return f"{base}·{suffix}"
 
     def _video_budget_take(self) -> bool:
         """视频日预算：取一个名额。超限返回 False（调用方转「只登记不解析」）。

@@ -60,6 +60,11 @@ except Exception:  # noqa: BLE001  pragma: no cover
 # 加参数会破坏扩展名分派表；插件侧用 set_pdf_max_pages() 同步。
 _PDF_MAX_PAGES = 500
 
+# 扫描件 PDF 最多渲染几页送识别（v1.11.3）：由插件用 [image].max_images_per_file 注入。
+# 0 = 不限制（退回按 pdf_max_pages 全渲染，即 v1.10.0 的旧行为）。
+# 为什么要在渲染阶段就截断：一页一张 PNG 进内存是解析耗时的大头，渲染完再截断等于白干。
+_PDF_SCAN_IMAGE_LIMIT = 0
+
 # v1.6.0：解压/解析输出硬预算。GZ 与 ZIP 的实际读取成员共用一个累计上限；
 # 非 PDF 文本在统一入口检查字符数。PDF 继续使用页数截断语义。
 _MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
@@ -122,6 +127,55 @@ def set_pdf_max_pages(pages: int) -> None:
 def get_pdf_max_pages() -> int:
     """当前 PDF 页数上限（0 = 不限制）。"""
     return _PDF_MAX_PAGES
+
+
+def set_pdf_scan_image_limit(images: int) -> None:
+    """设置扫描件 PDF 最多渲染几页送识别（0 = 不限制，按 pdf_max_pages）。
+
+    v1.11.3：真机 11-29 16:11——一份 166 页扫描件把 166 页全渲染成 PNG 进内存，
+    最后只有 `[image].max_images_per_file`（默认 8）张被送 VLM，其余 158 张直接丢弃。
+    渲染是 `解析=27.39s` 的大头，等于白干；而日志还写着「已按图片识别前 166 页」，
+    把「渲染页数」冒充成「识别页数」，模型据此以为读完了整本。
+    把张数上限提前到渲染阶段，既省掉无效渲染，也让提示文案能说实话。
+    由插件在加载/热重载时用 `[image].max_images_per_file` 同步。
+    """
+    global _PDF_SCAN_IMAGE_LIMIT
+    try:
+        _PDF_SCAN_IMAGE_LIMIT = max(0, int(images or 0))
+    except (TypeError, ValueError):
+        _PDF_SCAN_IMAGE_LIMIT = 0
+
+
+def get_pdf_scan_image_limit() -> int:
+    """当前扫描件渲染页数上限（0 = 不限制）。"""
+    return _PDF_SCAN_IMAGE_LIMIT
+
+
+def _scan_page_limit(total: int, max_pages: int, image_limit: int) -> int:
+    """扫描件最多渲染几页：先受 pdf_max_pages，再受单文件图片张数上限。"""
+    limit = total if max_pages <= 0 else min(total, max_pages)
+    if image_limit > 0:
+        limit = min(limit, image_limit)
+    return max(0, limit)
+
+
+def _scan_limit_note(total: int, rendered: int, image_limit: int, max_pages: int) -> str:
+    """扫描件被截断时的提示文案（v1.11.3）。
+
+    必须同时给出三个数：总页数、实际送识别的页数、上限来自哪一条配置。
+    旧文案把 `rendered`（渲染页数）写成「已按图片识别前 N 页」，而真正的张数上限
+    在 fr_image 里才生效——真机 166 页扫描件只识别 8 页，日志却说识别了 166 页。
+    """
+    if max_pages > 0 and max_pages < total and (image_limit <= 0 or max_pages <= image_limit):
+        why = f"reader.pdf_max_pages={max_pages}"
+    elif image_limit > 0 and image_limit < total:
+        why = f"单文件图片上限 {image_limit} 张（[image].max_images_per_file）"
+    else:
+        why = "媒体总量上限"
+    return (
+        f"PDF 共 {total} 页（扫描件/无文字），已渲染前 {rendered} 页送识别，"
+        f"其余未识别（上限来自{why}）"
+    )
 
 
 @contextmanager
@@ -1211,8 +1265,8 @@ def _pdfium_render_pages(
     下版应按页类型分流（文字页保 72 DPI PNG、照片页走 150 DPI JPEG），
     而不是一刀切。用户已明确本版不动这一处（D17）。
 
-    页数先受 `pdf_max_pages` 约束，再由 `MediaCollector.limit_bytes` 与
-    `max_images_per_file` 约束（后者在 fr_image.prepare_candidates 里）。
+    页数先受 `pdf_max_pages` 约束，再受单文件图片张数上限（`_PDF_SCAN_IMAGE_LIMIT`，
+    v1.11.3 起在**渲染阶段**生效）与 `MediaCollector.limit_bytes` 约束。
     返回实际渲染的张数。
     """
     if _pdfium is None:
@@ -1227,7 +1281,10 @@ def _pdfium_render_pages(
     pdf = _pdfium.PdfDocument(path)
     try:
         total = len(pdf)
-        limit = total if max_pages <= 0 else min(total, max_pages)
+        image_limit = _PDF_SCAN_IMAGE_LIMIT
+        limit = _scan_page_limit(total, max_pages, image_limit)
+        if limit <= 0:
+            return 0
         for i in range(limit):
             page = pdf[i]
             try:
@@ -1250,12 +1307,12 @@ def _pdfium_render_pages(
             if not collector.add(data, "png", f"第 {i + 1} 页"):
                 break
             rendered += 1
-        if limit < total:
-            _note(
-                notes,
-                f"PDF 共 {total} 页（扫描件/无文字），已只渲染前 {limit} 页"
-                f"（reader.pdf_max_pages={max_pages}）",
-            )
+        if rendered < total:
+            # v1.11.3：说清「总页数 / 实际渲染并送识别的页数 / 被谁截断」。
+            # 旧文案把 rendered（渲染页数）写成「已按图片识别前 N 页」，而真正的
+            # 张数上限在 fr_image 里才生效——真机 166 页扫描件只识别 8 页，日志却说
+            # 识别了 166 页，模型据此以为读完了整本。
+            _note(notes, _scan_limit_note(total, rendered, image_limit, max_pages))
     finally:
         pdf.close()
     return rendered
@@ -1286,9 +1343,11 @@ def _read_pdf(path: str, notes: Optional[list] = None) -> str:
             if sink is not None:
                 rendered = _pdfium_render_pages(path, max_pages, sink, notes)
                 if rendered:
+                    # v1.11.3：只说「本次识别了几页」，不再暗示整本都读了。
+                    # 总页数与截断原因由 _pdfium_render_pages 在截断时另行公告。
                     _note(
                         notes,
-                        f"PDF 无文字层，已按图片识别前 {rendered} 页"
+                        f"PDF 无文字层，本次按图片识别 {rendered} 页"
                         "（扫描件；图文混排 PDF 的图仍不识别）",
                     )
                     return ""  # 正文为空，内容全部来自图片描述
