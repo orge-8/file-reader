@@ -56,10 +56,18 @@ except Exception:  # noqa: BLE001  pragma: no cover
     _pdfium = None
 
 
+# ─── 解析预算的默认值（v1.11.5 收拢，唯一出处）────────────────────
+# 这三个数字原来各写三处：模块常量、`set_parse_limits()`/`set_pdf_max_pages()` 的签名
+# 默认值、plugin.py 里 pydantic Field 的 default。改一处漏两处不会报错，只会静默不一致
+# （比如把文本上限调到 500 万，插件仍按 200 万注入），所以统一到这里，其余全部引用。
+DEFAULT_MAX_TEXT_CHARS = 2_000_000
+DEFAULT_MAX_UNCOMPRESSED_MB = 20
+DEFAULT_PDF_MAX_PAGES = 500
+
 # PDF 页数上限（v1.4.0）：由插件配置 reader.pdf_max_pages 注入，0 = 不限制。
 # 放在模块级是因为解析函数签名要走 SUPPORTED_EXTENSIONS 的 `Callable[[str], str]`，
 # 加参数会破坏扩展名分派表；插件侧用 set_pdf_max_pages() 同步。
-_PDF_MAX_PAGES = 500
+_PDF_MAX_PAGES = DEFAULT_PDF_MAX_PAGES
 
 # 扫描件 PDF 最多渲染几页送识别（v1.11.3）：由插件用 [image].max_images_per_file 注入。
 # 0 = 不限制（退回按 pdf_max_pages 全渲染，即 v1.10.0 的旧行为）。
@@ -68,20 +76,19 @@ _PDF_SCAN_IMAGE_LIMIT = 0
 
 # v1.6.0：解压/解析输出硬预算。GZ 与 ZIP 的实际读取成员共用一个累计上限；
 # 非 PDF 文本在统一入口检查字符数。PDF 继续使用页数截断语义。
-_MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
-_MAX_TEXT_CHARS = 2_000_000
+_MAX_UNCOMPRESSED_BYTES = DEFAULT_MAX_UNCOMPRESSED_MB * 1024 * 1024
+_MAX_TEXT_CHARS = DEFAULT_MAX_TEXT_CHARS
 
 
-def set_parse_limits(*, max_uncompressed_mb: int = 20, max_text_chars: int = 2_000_000) -> None:
+def set_parse_limits(
+    *,
+    max_uncompressed_mb: int = DEFAULT_MAX_UNCOMPRESSED_MB,
+    max_text_chars: int = DEFAULT_MAX_TEXT_CHARS,
+) -> None:
     """由插件加载/热重载时注入解析预算（0 = 关闭对应预算）。"""
     global _MAX_UNCOMPRESSED_BYTES, _MAX_TEXT_CHARS
     _MAX_UNCOMPRESSED_BYTES = max(0, int(max_uncompressed_mb or 0)) * 1024 * 1024
     _MAX_TEXT_CHARS = max(0, int(max_text_chars or 0))
-
-
-def get_parse_limits() -> tuple[int, int]:
-    """返回 (解压字节上限, 非 PDF 文本字符上限)，0 表示不限制。"""
-    return _MAX_UNCOMPRESSED_BYTES, _MAX_TEXT_CHARS
 
 
 class _ZipBudget:
@@ -122,12 +129,7 @@ def set_pdf_max_pages(pages: int) -> None:
     try:
         _PDF_MAX_PAGES = max(0, int(pages or 0))
     except (TypeError, ValueError):
-        _PDF_MAX_PAGES = 500
-
-
-def get_pdf_max_pages() -> int:
-    """当前 PDF 页数上限（0 = 不限制）。"""
-    return _PDF_MAX_PAGES
+        _PDF_MAX_PAGES = DEFAULT_PDF_MAX_PAGES
 
 
 def set_pdf_scan_image_limit(images: int) -> None:

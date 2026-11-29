@@ -60,7 +60,7 @@ v1.6.0 面向 4GB 真机，按「峰值 + 稳态 + 故障重试」三条链路�
 | 多文件峰值叠加 | 默认只激活 1 个文件处理，队列最多 3 个；全局数据预算 192MB | 队列满或预算不足时**拒绝新文件并保留旧文件** |
 | 长期驻留 | 同名 BM25 替换、批量清理、通知/摘要任务/全文缓存回收 | 同名覆盖不再残留旧文本，历史会话键不再增长 |
 | 故障重试重复解析 | embedding 失败保存 chunks 磁盘重试包，重试只做 embedding | 30 次重试中解析次数与 Omni 调用次数均为 1 |
-| 解压/解析放大 | GZ 实际解压上限、ZIP 实际读取成员累计上限、非 PDF 文本上限 | 超限明确拒绝；PDF 仍按页数截断并提示 |
+| 解压/解析放大 | GZ 实际解压上限、ZIP 实际读取成员累计上限、非 PDF 文本上限 | GZ/ZIP 超限明确拒绝；非 PDF 文本 v1.11.5 起改为**截断并在正文末尾标注「其余内容没有读到」**；PDF 仍按页数截断并提示 |
 
 BM25 postings 采用 `array('I')` 扁平结构，并在构建中逐块检查 token/posting 上限，超限立即停止并退回纯向量；不会再出现“完整建完几十万 posting 才发现超限”的峰值。`/file_status` 会显示插件 PID、数据占用估算、队列拒绝次数、重试包磁盘量以及词法 tokens/postings。
 
@@ -169,7 +169,7 @@ pip install pandas openpyxl  # 仅 .xls / .ods 老表格格式（xlsx/csv 已零
 | reader.data_budget_mb | int | 192 | 全部会话的近似数据预算：chunks + 向量 + 矩阵 + BM25。超限拒绝新文件，不淘汰旧文件；0 = 不限制。不包含 MaiBot/Python 基础运行内存 |
 | reader.retry_disk_budget_mb | int | 128 | embedding 失败重试包与临时文件总磁盘上限；超限拒绝新重试并提示重发；0 = 不限制 |
 | reader.max_uncompressed_mb | int | 20 | GZ 解压后与 ZIP 实际读取成员的累计上限；超限明确拒绝，防压缩炸弹 |
-| reader.parsed_text_max_chars | int | 2000000 | 非 PDF 文档解析文本上限（字符数），超限明确拒绝；PDF 仍按页数截断；0 = 不限制 |
+| reader.parsed_text_max_chars | int | 2000000 | 非 PDF 文档解析文本上限（字符数）。v1.11.5 起超限**截断而非拒绝**：保留前 N 字符，正文末尾追加 `[内容已截断]` 标注、解析提示同时记一条（真机 11-29 那份 256 万字的《当茉莉花开时》因此能读到前 200 万字）；PDF 仍按页数截断；0 = 不限制 |
 | reader.chunk_size | int | **1024**（v1.4.0，旧版 512） | 分块大小（字符数）。块数直接决定 embedding 批次数：52 万字日志实测 1351 块/22 批 → 591 块/10 批。检索粒度变粗由 BM25 词法检索兜底 |
 | reader.chunk_overlap | int | **128**（v1.4.0，旧版 100） | 分块重叠（字符数），随 chunk_size 同比放大（约 12%） |
 | reader.pdf_max_pages | int | 500 | PDF 最多解析页数（v1.4.0）：超过即截断，并在日志与回执中提示「共 N 页、只读前 M 页」；0 = 不限制 |
@@ -613,7 +613,7 @@ python tools/check_plugin.py plugins/file-reader
 # 冒烟测试（FakeHost 完整生命周期，12 项：组件清单 / manifest 一致性 / SSRF 守卫 / 卸载收尾 / 音频通道）
 python plugins/file-reader/tests/smoke_test.py
 
-# pytest（493 项：下载安全守卫 + 分块 / 词法 / 注入 / 格式解析 / 提速专项 / 音频 / 视频 / v1.6.0 容量与重试包 / v1.10.0 会话隔离 + 分词器 + 图片通道 + 媒体抽取，门禁里的 pytest 步骤跑的就是它）
+# pytest（600 项：下载安全守卫 + 分块 / 词法 / 注入 / 格式解析 / 提速专项 / 音频 / 视频 / v1.6.0 容量与重试包 / v1.10.0 会话隔离 + 分词器 + 图片通道 + 媒体抽取 / v1.11.x 注入范围 + 概览兜底 + query 提取 + 占位名去冲突 + 压缩包与纯文本嗅探，门禁里的 pytest 步骤跑的就是它）
 python -m pytest -q plugins/file-reader/tests
 
 # 宿主级加载探针（官方 MaiBot 源码 PluginLoader，严格版本区间 + SDK 契约 + 组件数）
@@ -656,7 +656,8 @@ python plugins/file-reader/test_file_reader.py
 - **升级后 `/file_status` 里看不到新配置项**：宿主的 `config.toml` 只在文件**不存在**时生成，之后只会补新增字段、**已存在字段的值一律保留**。所以 `file_max_rounds` 若想用新的 20，需要手动改 `config.toml` 或删掉它重新生成（删前记得抄下 `admin_ids` 之类的现值）。v1.6.0 新增的容量/预算字段同样需要手动补齐，活跃/队列槽位修改后要完整重启。
 - **文件被拒「当前处理队列已满」**（v1.6.0）：默认只激活 1 个、队列最多 3 个文件；等前序完成后重发即可。不要盲目调大 `active_file_limit`，4GB 机器上会线性放大峰值。
 - **文件被拒「数据预算不足」**（v1.6.0）：`/file_status` 查看数据占用估算与预算。先 `/clear_file` 释放当前会话，或按机器内存调整 `data_budget_mb`；系统**不会**为接收新文件而静默淘汰旧文件。
-- **文件被拒「解析文本/解压后超过上限」**（v1.6.0）：GZ/ZIP 与非 PDF 文本有硬上限，PDF 仍按页数截断。拆分文件或按需调高 `max_uncompressed_mb` / `parsed_text_max_chars`。
+- **文件被拒「解压后超过上限」**（v1.6.0）：GZ/ZIP 的累计读取有硬上限。拆分或调高 `max_uncompressed_mb`。
+- **超长文本只读到前一段**（v1.11.5）：非 PDF 文本超过 `parsed_text_max_chars` 时**不再整份拒绝**，而是截断到上限并在正文末尾写明「其余内容没有读到」。要读全需拆分或调高该上限；PDF 仍按 `pdf_max_pages` 截断。
 - **文件聊着聊着就没了**：v1.3.0 起有效期按「最后一次被注入」滑计算，并新增绝对上限 `file_absolute_ttl`（默认 720 分钟）。若确实需要更久，调大这两项；`file_max_rounds` 也要一起看（默认 20 轮，只给实际被问到的文件计轮）。
 - **音频文件收到「需要音频理解模型…未配置 API Key」**（v1.5.0）：按「音频文件」章节开通百炼并把 Key 填进 `[audio].api_key`，配置后重发即可。
 - **视频文件收到「需要视频理解模型…未配置 API Key」**（v1.8.0）：按「视频文件」章节开通火山方舟并把 Key 填进 `[video].api_key`，配置后重发即可。

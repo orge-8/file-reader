@@ -60,6 +60,9 @@ import fr_video  # noqa: E402  （v1.8.0 视频理解；同上）
 import fr_image  # noqa: E402  （v1.10.0 内嵌图片视觉通道；同上）
 import fr_image_compress  # noqa: E402  （v1.10.0 送模型前压缩；同上）
 from file_parser import (  # noqa: E402
+    DEFAULT_MAX_TEXT_CHARS,
+    DEFAULT_MAX_UNCOMPRESSED_MB,
+    DEFAULT_PDF_MAX_PAGES,
     MediaCollector,
     collect_media,
     collect_parse_notes,
@@ -383,11 +386,11 @@ class ReaderConfig(PluginConfigBase):
     pending_file_limit: int = Field(default=3, description="文件处理队列总上限（含活跃任务，v1.6.0）。队列满时拒绝新文件并保留已有文件，避免无界排队")
     data_budget_mb: int = Field(default=192, description="插件全部会话的近似数据预算（MB，v1.6.0）：chunks + 向量 + 矩阵 + BM25；超限拒绝新文件。该值不包含 Python/MaiBot 基础运行内存")
     retry_disk_budget_mb: int = Field(default=128, description="embedding 失败重试包与临时文件总磁盘上限（MB，v1.6.0）；超限拒绝新重试并提示重发")
-    max_uncompressed_mb: int = Field(default=20, description="GZ 解压后/ZIP 实际读取成员累计上限（MB，v1.6.0）。压缩炸弹或异常包超过即明确拒绝，不静默截断")
-    parsed_text_max_chars: int = Field(default=2000000, description="非 PDF 文档解析文本上限（字符数，v1.6.0）：超过明确拒绝。PDF 仍按 pdf_max_pages 截断并提示")
+    max_uncompressed_mb: int = Field(default=DEFAULT_MAX_UNCOMPRESSED_MB, description="GZ 解压后/ZIP 实际读取成员累计上限（MB，v1.6.0）。压缩炸弹或异常包超过即明确拒绝，不静默截断")
+    parsed_text_max_chars: int = Field(default=DEFAULT_MAX_TEXT_CHARS, description="非 PDF 文档解析文本上限（字符数，v1.6.0）：v1.11.5 起超限改为截断并在正文末尾标注「其余内容没有读到」，不再整份拒绝。PDF 仍按 pdf_max_pages 截断并提示；0 = 不限制")
     chunk_size: int = Field(default=1024, description="分块大小（字符数）。v1.4.0 从 512 提到 1024：块数腰斩 ⇒ embedding 批次数腰斩（真机 1456 块 23 批 → 约 730 块 12 批），检索粒度变粗由 BM25 词法检索兜底")
     chunk_overlap: int = Field(default=128, description="分块重叠（字符数）。v1.4.0 从 100 调到 128（随 chunk_size 同比放大，保持约 12% 重叠）")
-    pdf_max_pages: int = Field(default=500, description="PDF 最多解析页数（v1.4.0）：超过即截断并在日志/回执中提示；0 = 不限制。防超大 PDF 长时间占用解析线程")
+    pdf_max_pages: int = Field(default=DEFAULT_PDF_MAX_PAGES, description="PDF 最多解析页数（v1.4.0）：超过即截断并在日志/回执中提示；0 = 不限制。防超大 PDF 长时间占用解析线程")
     chunk_merge_enabled: bool = Field(default=True, description="短碎片合并（v1.0.18 性能优化）：递归切分出的相邻短碎片合并到接近 chunk_size 再成块，块数降至约 1/3，入库向量化耗时同步下降；关闭则回退旧的逐碎片成块行为")
     retrieve_top_k: int = Field(default=6, description="检索返回的相关块数量")
     retrieve_use_matrix: bool = Field(default=True, description="矩阵化检索（v1.0.18 性能优化）：缓存 L2 归一化向量矩阵，查询时一次点积算全库相似度（入库/清理/删文件自动置脏重建）；块数多时检索开销显著下降，结果与逐条余弦一致；异常自动回退旧路径")

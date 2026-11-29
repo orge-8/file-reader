@@ -1,0 +1,26 @@
+# 存量超标文件基线（2026-11-29 装钩子时登记）
+#
+# 这些文件在装钩子之前就超过 5000 token，钩子对它们只警告、不拒绝提交，
+# 否则本仓库无法继续维护（plugin.py 几乎每次改动都会超过）。
+#
+# 规则：**只准减少，不准新增**。新文件必须 < 5000 token；要往这里加行，
+# 请在提交信息里写明为什么这一份不能拆。
+#
+# 想清掉某一行：把该文件拆到 5000 token 以下，然后删掉这一行。
+plugin.py
+test_file_reader.py
+file_parser.py
+README.md
+CHANGELOG.md
+tests/test_video_channel.py
+tests/smoke_test.py
+tests/test_snowluma_channel.py
+vector_store.py
+fr_video.py
+tests/test_image_integration.py
+tests/test_image_compress.py
+fr_image.py
+fr_image_compress.py
+tests/test_video_message.py
+# 归档文档：只增不改，拆开没有意义（正文一字未改地从 CHANGELOG.md 搬过来）
+docs/CHANGELOG-archive.md

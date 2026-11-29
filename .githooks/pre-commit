@@ -1,0 +1,68 @@
+#!/bin/sh
+# ─── 提交前文件大小闸门（tidy 2026-11-29）───────────────────────────
+# 规则：本次提交里「新增或修改」的文件超过 5000 token（字节 ÷ 4 ≈ 20 KB）就拒绝。
+# 理由：agent 每次读文件都要付 token 成本，超大文件必然只读到开头，改动容易落在错的
+#       位置（本项目 5642 行的 plugin.py 就是典型）。小文件按功能拆开，比一个大文件好改。
+# 例外：.githooks/size-baseline.txt 里登记的存量超标文件只警告不拦——不登记的话，
+#       这个仓库装完钩子就再也提交不了（plugin.py 每次改都会被拦）。
+# 跳过：锁文件、构建产物、缓存、二进制/压缩包/图片/字体。
+set -u
+
+LIMIT_TOKENS=5000
+LIMIT_BYTES=$((LIMIT_TOKENS * 4))
+BASELINE_FILE=".githooks/size-baseline.txt"
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$repo_root" || exit 0
+
+is_skipped() {
+    case "$1" in
+        package-lock.json|pnpm-lock.yaml|yarn.lock|poetry.lock|Pipfile.lock) return 0 ;;
+        *.lock|*.min.js|*.min.css|*.map|*.tsbuildinfo) return 0 ;;
+        *.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.bmp|*.pdf|*.mp3|*.mp4) return 0 ;;
+        *.zip|*.gz|*.tgz|*.whl|*.7z|*.rar|*.xz|*.bz2|*.tar) return 0 ;;
+        *.woff|*.woff2|*.ttf|*.otf|*.eot) return 0 ;;
+        *.pyc|*.pyd|*.so|*.dll|*.exe|*.bin|*.onnx|*.safetensors) return 0 ;;
+        __pycache__/*|*/__pycache__/*) return 0 ;;
+        dist/*|build/*|node_modules/*|*/node_modules/*|.venv/*|*/.venv/*) return 0 ;;
+    esac
+    return 1
+}
+
+in_baseline() {
+    [ -f "$BASELINE_FILE" ] || return 1
+    while IFS= read -r entry; do
+        case "$entry" in ''|'#'*) continue ;; esac
+        [ "$entry" = "$1" ] && return 0
+    done < "$BASELINE_FILE"
+    return 1
+}
+
+staged=$(mktemp) || exit 0
+trap 'rm -f "$staged"' EXIT
+git diff --cached --name-only --diff-filter=ACMR > "$staged" 2>/dev/null || exit 0
+
+bad=0
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -f "$f" ] || continue
+    is_skipped "$f" && continue
+    size=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+    [ -n "$size" ] || continue
+    [ "$size" -gt "$LIMIT_BYTES" ] || continue
+    if in_baseline "$f"; then
+        printf '⚠ %s 约 %s KB（~%s token），超过上限但在基线里，放行\n' \
+            "$f" "$((size / 1024))" "$((size / 4))" >&2
+    else
+        printf '✗ %s 约 %s KB（~%s token），超过 %s token 上限\n' \
+            "$f" "$((size / 1024))" "$((size / 4))" "$LIMIT_TOKENS" >&2
+        bad=1
+    fi
+done < "$staged"
+
+if [ "$bad" -eq 1 ]; then
+    printf '\n提交被拒。请把这个文件按功能拆成几个（每个 < %s token），或\n' "$LIMIT_TOKENS" >&2
+    printf '确实必须整份保留时（数据/归档），把它加进 %s 并写明原因。\n' "$BASELINE_FILE" >&2
+    exit 1
+fi
+exit 0
