@@ -633,6 +633,17 @@ python plugins/file-reader/test_file_reader.py
 > 下载安全用例「假失败」——那不是回归，是环境缺依赖。推荐用 devkit 的 venv：
 > `../tools/maibot-devkit/.venv/Scripts/python.exe test_file_reader.py`。
 
+### 提交前钩子（文件大小闸门）
+
+`.githooks/pre-commit` 会拒绝**超过 5000 token（约 20 KB）的新增/修改文件**，提示按功能拆分；
+存量超标文件登记在 `.githooks/size-baseline.txt`，只警告不拦（那份名单只准减少）。
+
+`core.hooksPath` 属于**本地配置，不随 clone 复制**，新环境首次拉取后需执行一次：
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## 故障排查
 
 排查顺序：`/file_status`（库规模/嵌入模型/配置/检索诊断）→ 插件日志（`[自检]` / `[下载拒绝]` / `[snowluma]` / `[napcat]` / `文件处理耗时` 开头）→ 下方常见问题对照。音频问题先看 `[自检] 音频通道` 与 `音频预检通过` 日志行。
