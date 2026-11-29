@@ -367,7 +367,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.10.0", description="配置版本（v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer，均带默认值；图片识别、会话隔离、zip 单层、二进制防护同属一版。存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="1.11.0", description="配置版本（v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -395,6 +395,23 @@ class ReaderConfig(PluginConfigBase):
     file_absolute_ttl: int = Field(default=720, description="文件绝对存活上限（分钟，自入库起算）：无论是否被问到，超过即清理，防文件永久驻留；0 = 不限制")
     cleanup_interval: int = Field(default=5, description="后台清理间隔（分钟）：清理过期文件、回收空会话向量库、裁剪概要冷却表")
     enable_group: bool = Field(default=True, description="是否处理群聊文件")
+    announce_in_group: bool = Field(
+        default=False,
+        description=(
+            "群聊是否向 Planner 公告「本会话已读入文件」（v1.11.0，默认关闭）："
+            "群里的文件不一定是发给 bot 的，公告等于暗示「这是给你的」，"
+            "Planner 会主动拿别人的文件接话。关闭后群里仍会公告「正在解析」状态，"
+            "避免模型误判「文件读不到」。需要旧行为时置 true"
+        ),
+    )
+    notify_when_ready: bool = Field(
+        default=True,
+        description=(
+            "私聊文件解析入库完成后唤醒 Planner，由它决定是否告知用户「可以问了」（v1.11.0，默认开启）："
+            "解决「收到文件只让对方等、解析完没有下文」。仅私聊、且解析耗时 ≥10 秒才触发，群聊不触发。"
+            "插件不会直发消息，是否开口由模型决定。关闭后行为回到 v1.10.0"
+        ),
+    )
     download_url_policy: str = Field(
         default=DOWNLOAD_POLICY_WHITELIST,
         description=(
@@ -856,6 +873,14 @@ class FileReaderPlugin(MaiBotPlugin):
         # 「文件正在处理」，回话时就不会说死。
         self._parsing: dict[int, dict[str, Any]] = {}
         self._parse_seq: int = 0
+        # v1.11.0：会话 -> 是否群聊。收文件时记下，供两处使用：
+        #   - announce_file_context 决定要不要公告「已读入文件」（群聊默认不公告）
+        #   - 入库完成唤醒 Planner 只在私聊触发
+        # 为什么必须自己记：maisaka.planner.before_request 的载荷只有
+        # items / built_message_count / session_id，没有 is_group；宿主自己判 @ 是在
+        # 更晚的 scene 阶段（src/maisaka/scenes/group/behavior.py）才写 message.is_at。
+        # 未知会话按私聊处理——宁可多公告一次，也不静默吞掉私聊的文件。
+        self._session_is_group: dict[str, bool] = {}
         # v1.3.8：正在处理中的会话键 (session_id, conversation_id) -> 并发计数。清理循环必须跳过它们，
         # 否则「解析/向量化耗时 > cleanup_interval」时，空壳会被 drop，而 _handle_file
         # 仍持有该 VectorStore 引用并往里写——日志显示入库成功，store 里却什么都没有。
@@ -1470,16 +1495,18 @@ class FileReaderPlugin(MaiBotPlugin):
             return {"action": "continue"}
 
         # 群聊开关（兼容 message_info.group_id 平铺与 group_info 嵌套两种形态）
-        if not self.config.reader.enable_group:
-            mi = message.get("message_info") or {}
-            gi = mi.get("group_info") if isinstance(mi, dict) else None
-            is_group = bool(
-                (isinstance(mi, dict) and mi.get("group_id"))
-                or (isinstance(gi, dict) and (gi.get("group_id") or gi.get("group_name") or gi.get("group_all")))
-                or kwargs.get("is_group")
-            )
-            if is_group:
-                return {"action": "continue"}
+        # 群聊判定（兼容 message_info.group_id 平铺与 group_info 嵌套两种形态）。
+        # v1.11.0：从「只在 enable_group 关闭时才需要算」提升为无条件计算——下面两个新行为
+        # 都要用它：群聊是否向 Planner 公告已读入文件、私聊入库完成是否唤醒 Planner。
+        mi = message.get("message_info") or {}
+        gi = mi.get("group_info") if isinstance(mi, dict) else None
+        is_group = bool(
+            (isinstance(mi, dict) and mi.get("group_id"))
+            or (isinstance(gi, dict) and (gi.get("group_id") or gi.get("group_name") or gi.get("group_all")))
+            or kwargs.get("is_group")
+        )
+        if not self.config.reader.enable_group and is_group:
+            return {"action": "continue"}
 
         # 提取文件段
         files = self._extract_files(message)
@@ -1506,6 +1533,14 @@ class FileReaderPlugin(MaiBotPlugin):
         session_id = str(self._pick_session_id(message, kwargs) or "default")
         conversation_id = str(kwargs.get("session_id") or session_id)
         stream_id = str(self._pick_stream_id(message, kwargs) or "")
+        # v1.11.0：把群聊标志留在会话上，供公告与入库唤醒复用（见 _session_is_group 注释）
+        self._session_is_group[session_id] = is_group
+        if len(self._session_is_group) > 256:
+            # 只留 store 里还活着的会话，防止长期运行后这张表无限增长
+            live_sids = {sid for (sid, _cid) in self._store._sessions}
+            self._session_is_group = {
+                k: v for k, v in self._session_is_group.items() if k in live_sids
+            }
 
         # 去重：同一 session 同一文件 10 秒内只处理一次
         # （before/after 双 hook 各看到一次；同群同一文件还会以「真实 file 段 + 群文件上传通知」
@@ -2446,6 +2481,13 @@ class FileReaderPlugin(MaiBotPlugin):
             self._memo_invalidate_session(session_id)
             # v1.3.0：同名文件这次读成功了，清掉之前留下的失败通知
             self._clear_notices(session_id, name)
+            # v1.11.0：私聊入库完成 → 唤醒 Planner，让它自己决定要不要说一句。
+            # 解决的是「收到文件只让对方等，解析完就没有下文」：silent_success=True 且
+            # ack_min_chars=0 时，私聊里解析完成不会有任何消息，用户不知道能问了。
+            # 刻意**不直发**聊天消息 —— 直发是被 v1.3.7 否决过的做法（与人格化回复并列）。
+            await self._notify_ready(
+                session_id, stream_id, name, len(entry.chunks), time.time() - started_at
+            )
             # v1.3.7：默认关闭（ack_min_chars=0）。这条是插件直发的独立消息，会与人格化回复
             # 并列出现在聊天里（真机 22:10 日志：先是「已读取《VoidMeleeAura.cs》，共 60 段」，
             # 随后才是模型自己的答复），对人格驱动场景是纯噪音。保留为可选开关，
@@ -2525,6 +2567,51 @@ class FileReaderPlugin(MaiBotPlugin):
                 self._active_sem.release()
             if pending_held:
                 self._pending_sem.release()
+
+    def _is_group_session(self, session_id: str) -> bool:
+        """该会话是否为群聊（v1.11.0）。
+
+        判定来源是收文件时记下的标志（`_detect_file` 写入）。插件侧没有别的可靠来源：
+        `maisaka.planner.before_request` 的载荷只有 items / built_message_count / session_id，
+        宿主自己判 @ 是在更晚的 scene 阶段才写 `message.is_at`。
+        未知会话按私聊处理——宁可多公告一次，也不静默吞掉私聊的文件。
+        """
+        return bool(self._session_is_group.get(session_id, False))
+
+    async def _notify_ready(
+        self, session_id: str, stream_id: str, name: str, segments: int, elapsed: float
+    ) -> None:
+        """私聊入库完成后唤醒 Planner，由模型自己决定是否开口（v1.11.0）。
+
+        为什么走 `maisaka.proactive.trigger` 而不是插件直发：宿主注入的原文是
+        「插件请求你主动处理一轮聊天……自行决定是否回复以及如何表达」，语气归 persona；
+        直发一条「已读取《X》」正是 v1.3.7 否决过的做法（与人格化回复并列、纯噪音）。
+        任何失败都只记 warning，绝不让入库流程背锅。
+        """
+        if not bool(getattr(self.config.reader, "notify_when_ready", False)):
+            return
+        if self._is_group_session(session_id):
+            return
+        if elapsed < self._NOTIFY_MIN_SECONDS or not stream_id:
+            return
+        try:
+            await self.ctx.maisaka.proactive.trigger(
+                stream_id=stream_id,
+                intent=(
+                    f"《{name}》已解析入库（共 {segments} 段），现在可以检索了。"
+                    "如果用户刚才在等这个文件，可以据此回应；没有在等就不必开口。"
+                ),
+                reason="file_reader:file_ready",
+            )
+            self.ctx.logger.info(
+                "入库完成已唤醒 Planner：%s（会话 %s，耗时 %.1fs）", name, session_id, elapsed
+            )
+        except Exception as e:  # noqa: BLE001
+            # 能力未授权（manifest 缺 maisaka.proactive.trigger）、流不存在、策略拒绝……
+            # 一律静默降级：唤醒只是体验优化，不该影响入库结果。
+            self.ctx.logger.warning(
+                "入库完成唤醒 Planner 失败（不影响入库）：%s: %s", type(e).__name__, e
+            )
 
     def _video_budget_take(self) -> bool:
         """视频日预算：取一个名额。超限返回 False（调用方转「只登记不解析」）。
@@ -4147,7 +4234,16 @@ class FileReaderPlugin(MaiBotPlugin):
                 return {"action": "continue"}
 
             parts: list[str] = []
-            if has_files:
+            # v1.11.0：群聊默认不公告「已读入文件」。群里的文件不一定是发给 bot 的
+            # （`enable_group` 只管「读不读」，不管「是否为你而读」），公告等于替上传者
+            # 把文件推到 Planner 面前，它会主动拿别人的文件接话。
+            # 「正在解析」状态**不压**（见下方 parsing 分支）：那条防的是模型断言内容缺失，
+            # 压掉会制造反向误判。
+            announce_loaded = (
+                bool(getattr(self.config.reader, "announce_in_group", False))
+                or not self._is_group_session(session_id)
+            )
+            if has_files and announce_loaded:
                 supply = (
                     "全文会在生成回复时自动附上"
                     if self._full_text_within_limit(vs) is not None
@@ -4221,6 +4317,10 @@ class FileReaderPlugin(MaiBotPlugin):
                     )
             if parsing:
                 parts.append(self._parsing_notice(parsing))
+            # v1.11.0：群聊压掉「已读入文件」后，若又没有解析中的文件，parts 会是空列表——
+            # `_inject_items` 无条件追加一条 item，不拦就会注入一条空公告。
+            if not parts:
+                return {"action": "continue"}
             return self._inject_items(items, kwargs, "".join(parts), kind="planner-notice")
         except Exception as e:  # noqa: BLE001
             self.ctx.logger.error("向 Planner 公告文件状态失败: %s", e)
@@ -4402,6 +4502,11 @@ class FileReaderPlugin(MaiBotPlugin):
     # 工具结果不是 SystemMessageItem，拿不到我们的 item_id 前缀，只能靠它识别
     # 「模型已经拿到文件内容了」，否则 hook 会紧接着再注入一遍。
     _TOOL_TEXT_MARK = "【文件检索】"
+
+    #: v1.11.0：入库完成唤醒 Planner 的最小耗时门槛（秒）。低于这个值说明解析很快，
+    #: 用户大概率没经历「等」的过程，多花一次模型调用没有收益。
+    #: 用类常量而不是配置键——本次只打算新增两个键，配置面不再膨胀。
+    _NOTIFY_MIN_SECONDS = 10.0
 
     @classmethod
     def _already_injected(cls, items: list) -> bool:
@@ -4804,6 +4909,23 @@ class FileReaderPlugin(MaiBotPlugin):
             "在当前会话已上传的文件中检索与问题相关的片段。"
             "当用户上传过文件（PDF/Word/Excel/PPT/代码等）或询问文件内容时调用。"
             "会话归属由宿主自动带入，正常情况下**不需要**传 session_id。"
+            # v1.11.0：群聊里文件不一定是发给 bot 的，本插件没有相关性闸门
+            # （enable_group 只管「读不读」，不管「是否为你而读」），只能靠这段提示收口。
+            "群聊里文件不一定是发给你的：与当前对话无关时不必主动检索。"
+            "单次只返回最相关的片段；小文件会直接返回全文，一次就够。"
+            "大文件的概括、对比、跨章节问题，或返回「未在文件中检索到相关内容」时，"
+            "可以换关键词再查：同义改写、拆成子问题、改用具体的人名/章节/字段名，"
+            "最多再试 2~3 次，仍查不到就如实说明，不要编造。"
+            # v1.11.0：解析未完成时 search_file 同样返回上面那句「未检索到」，
+            # 而 _parsing_notice 又要求「不要重复调用文件读取工具」——不加这句会正面打架。
+            "若公告或提示说文件仍在解析，说明还没读完，此时不要反复重试，等入库后再查。"
+            # v1.11.0：deferred 工具的描述每轮都在 Planner 眼里（宿主
+            # runtime.build_deferred_tools_reminder），Planner 自己 tool_search 后也能直接调，
+            # 所以这里把两条路径并列写，别让 Planner 以为只能走子代理。
+            "这类要反复检索、返回片段又多的任务，你也可以自己连续查几次；"
+            "片段量很大时建议派发 subagent 并把 search_file 授权给它，"
+            "task 里写清要查的问题、涉及的文件名和期望的结论形式；"
+            "子代理只把结论交回，原始片段不占你的上下文。"
         ),
         parameters=[
             ToolParameterInfo(

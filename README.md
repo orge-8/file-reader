@@ -181,6 +181,8 @@ pip install pandas openpyxl  # 仅 .xls / .ods 老表格格式（xlsx/csv 已零
 | reader.file_absolute_ttl | int | 720 | 文件绝对存活上限（分钟，自入库起算）：一直被问到的文件也不能永久驻留；0 = 不限制 |
 | reader.cleanup_interval | int | 5 | 后台清理间隔（分钟）；同时负责回收空会话向量库与裁剪概要冷却表（v1.1.0） |
 | reader.enable_group | bool | true | 是否处理群聊文件 |
+| reader.announce_in_group | bool | false | 群聊是否向 Planner 公告「本会话已读入文件」（v1.11.0）。群里的文件不一定是发给 bot 的，公告等于暗示「这是给你的」，Planner 会主动拿别人的文件接话；关闭后群里**仍会**公告「正在解析」状态，避免模型误判内容缺失。需要旧行为时置 true |
+| reader.notify_when_ready | bool | true | 私聊文件解析入库完成后唤醒 Planner，由它决定是否告知用户「可以问了」（v1.11.0）。解决「收到文件只让对方等、解析完没有下文」；仅私聊、且解析耗时 ≥10 秒才触发，群聊不触发。插件**不直发**消息，是否开口由模型决定（直发会与人格化回复并列，v1.3.7 已否决） |
 | reader.download_url_policy | str | whitelist | URL 下载校验策略（v1.2.0）：`whitelist` = 只允许白名单域名；`public` = 允许任意主机但仍必须是公网 IP；`off` = 不校验（仅排障，危险）。三种策略**都**拒绝回环/私网/链路本地地址并逐跳校验重定向；写错的值退回 `whitelist`。v1.2.1 起校验通过的 IP 会**钉定到实际连接**（Host/SNI/证书校验仍按原主机名），DNS 重绑定窗口关闭 |
 | reader.download_allowed_hosts | str | ftn.qq.com,qfile.qq.com,nt.qq.com.cn,qq.com,weixin.qq.com | URL 下载域名白名单，逗号分隔，后缀匹配（含子域，边界安全：`eviltfn.qq.com` 不匹配 `ftn.qq.com`）。留空 = `whitelist` 下拒绝一切 URL 下载 |
 | reader.download_max_redirects | int | 3 | URL 下载最大重定向跳数，**每一跳重新做域名+地址校验**；0 = 不跟随重定向 |

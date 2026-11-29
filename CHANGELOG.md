@@ -8,6 +8,7 @@ README 只保留「原理 / 安装 / 配置 / 命令 / 安全策略 / 常见问�
 
 | 版本 | 日期 | 主题 |
 |---|---|---|
+| v1.11.0 | 2026-11-29 | `search_file` 描述补多轮检索与 subagent 派发指引（deferred 目录可见，引导大文件问答派发子代理；行为逻辑无改动）+ 群聊不再公告「已读入文件」+ 私聊入库完成唤醒 Planner |
 | v1.10.0 | 2026-11-26 | **会话隔离修复** + **文件内嵌图片视觉化** + **图片送模型前压缩** + **jieba 分词开关** + **zip 单层解析**；同一批还含图片准确原因/二进制改名防护/双消息同一下载（真机 11-26 00:36 + 21:39 日志）。图片走宿主 `vlm` 任务（docx/pptx/xlsx 内 media、扫描件 PDF 整页、zip 内图片、`file` 段直送图片），8 图/文件 + 闸门 + 日预算 30 张；送模型前本地压到长边 ≤2048、WebP q85 起渐进降到 q70 地板，`max_image_mb` 由「硬拒线」改为「压缩目标」；`search_file` 按「归属是否已知」二分，已知会话无文件时**不再跨会话回退**；BM25 可选 jieba 分词（默认 bigram 不变） |
 | v1.9.2 | 2026-11-21 | 修复纯音频 MP4 被误判成视频（真机 11-21 11:59 日志）：无扩展名占位名内容嗅探时，mp4/mov 容器命中后读 moov 轨道（trak/mdia/hdlr），只有 soun 轨判音频走 Omni、含 vide 轨才走视频；修「12.mp3 实为 MP4 封装音频却被当 附件.mp4 送进视频通道」 |
 | v1.9.1 | 2026-11-19 | QQ「视频」消息（video 段）接入读取链路（真机 21:14 日志）：`[视频]` 降级文本解析 + video 段提取 + 适配器 RPC get_msg 回溯取 URL（不依赖 NapCat HTTP）；修「视频全程零日志、Planner 误称看不了视频」 |
@@ -53,6 +54,85 @@ README 只保留「原理 / 安装 / 配置 / 命令 / 安全策略 / 常见问�
 | v1.0.3 | 2026-09-02 |  |
 | v1.0.2 | 2026-09-02 |  |
 | v1.0.1 | 2026-09-02 |  |
+
+---
+
+## v1.11.0（2026-11-29）search_file 描述引导多轮检索 + 群聊不公告已读入 + 私聊入库完成唤醒
+
+> 起因是两条使用体验反馈：**群里别人互传的文件会被 bot 当自己的接话**、
+> **私聊发了文件只得到「还在读」，解析完就没有下文**。
+> 同一批还补了 `search_file` 描述缺多轮检索信号的问题（Planner 查一次不中就放弃）。
+
+### 1. `search_file` 描述：补多轮检索与子代理派发指引
+
+**先纠正一个机制误解**：MaiBot 1.4.x 里插件工具默认确实是 `deferred`
+（`src/plugin_runtime/component_query.py` 的 `_get_tool_visibility`：无 `visibility`
+metadata 且 `core_tool` 为假 → `deferred`），但 `deferred` **不等于「只在子代理可见」**。
+宿主 `runtime.build_deferred_tools_reminder()` 会把每个 deferred 工具的
+`name: 完整描述` 写进每轮 Planner 的 `<system-reminder>`，Planner 经 `tool_search`
+发现后也能**自己直接调用**（`reasoning_engine._build_action_tool_definitions`，
+`active_specs = visible + discovered`）。也就是说这段描述每轮都在 Planner 眼前，
+改它直接生效，不需要靠子代理转达。
+
+描述本体做三处增补（原有语义逐字保留）：
+
+| 增补 | 原因 |
+|---|---|
+| 「群聊里文件不一定是发给你的：与当前对话无关时不必主动检索」 | 群聊没有相关性闸门（`enable_group` 只管读不读） |
+| 「若公告或提示说文件仍在解析……不要反复重试，等入库后再查」 | 解析未完成时 `search_file` 返回的也是「未检索到相关内容」，与新加的「换关键词再查 2~3 次」正面冲突；而 `_parsing_notice` 又明确要求「不要重复调用文件读取工具」 |
+| 「你也可以自己连续查几次；片段量很大时建议派发 subagent」 | 原描述只写了子代理路径，容易让 Planner 以为不能自己查 |
+
+保留不动的四条契约：「小文件会直接返回全文」（对应 `direct_inject_max_chars` 直注路径）、
+「未在文件中检索到相关内容」逐字（无命中文案）、「最多再试 2~3 次」（`_touch_injected`
+→ `_tick_rounds_once` 按 `(session, query_key)` 120s 去重，`file_max_rounds` 默认 20）、
+「把 search_file 授权给它」+ task 自包含（子代理看不到聊天记录）。
+
+**没有**加 `visibility="visible"` / `core_tool=True` —— 保持 deferred 是本轮的设计意图。
+
+### 2. 群聊不再公告「已读入文件」（`[reader].announce_in_group`，默认 false）
+
+群里任何成员发的文件都会解析入库（`enable_group` 默认 true，且没有「是否 @bot」判断），
+而 `announce_file_context` 又会公告「本会话已读入文件：《x.pdf》，全文会自动附上」。
+这条公告等于替上传者把文件推到 Planner 面前，它就会主动拿别人的文件接话。
+
+- 群聊默认**不**公告「已读入文件」（文档 / 音频 / 视频 / 图片四段全压）
+- 「正在解析」状态**保留**：它防的是模型断言「内容缺失」（v1.3.9 真机事故），压掉会制造反向误判
+- 私聊行为完全不变
+- 压掉后若 `parts` 为空则直接返回 `continue` —— `_inject_items` 无条件追加 item，不拦就会注入一条空公告
+- 需要旧行为时置 `announce_in_group = true`
+
+### 3. 私聊入库完成唤醒 Planner（`[reader].notify_when_ready`，默认 true）
+
+`silent_success=true` 与 `ack_min_chars=0` 双默认关闭，加上 `_parsing_notice` 只注入
+Planner、不发聊天，导致私聊里文件解析完成后**没有任何消息**，用户不知道何时能问。
+
+修法走 `maisaka.proactive.trigger`：宿主注入的原文是「插件请求你主动处理一轮聊天……
+**自行决定是否回复以及如何表达**」，语气仍归 persona。
+
+- 仅在**私聊** + `notify_when_ready=true` + 解析耗时 ≥ `_NOTIFY_MIN_SECONDS = 10` 秒时触发
+- 插件**不直发**聊天消息 —— 直发「已读取《x》，共 N 段」是 v1.3.7 否决过的做法（与人格化回复并列）
+- 任何异常（能力未授权 / 流不存在 / 策略拒绝）只记 warning，绝不影响入库
+- 10 秒门槛用类常量而非配置键：本次只新增两个键，配置面不再膨胀
+
+**`_manifest.json` 的 `capabilities` 必须追加 `maisaka.proactive.trigger`**：这是运行时硬授权
+（`host/authorization.py` 只永远放行 `api.replace_dynamic`，其余按
+`payload.capabilities_required` 建令牌），漏声明会得到「插件 X 未获授权能力」而静默不唤醒。
+
+### 版本与配置
+
+- 插件版本 `1.10.0` → `1.11.0`（MINOR：新增配置键与新行为，参照 v1.10.0 加 `[image]` 整节的先例）
+- `config_version` `1.10.0` → `1.11.0`：新增 `[reader].announce_in_group` / `[reader].notify_when_ready`，
+  存量 `config.toml` 不含新键，需在 WebUI 保存一次或删除后重新生成
+- 检索 / 向量化 / 分块 / 轮数配额 / 会话解析算法**零改动**
+
+### 测试
+
+- 新增 `tests/test_v1110_injection_scope.py`（11 个用例）：群聊不公告 / 私聊照旧公告 / 开关恢复 /
+  群聊仍公告解析中 / 两个新键默认值 / 私聊唤醒一次且 intent 带文件名 / 群聊不唤醒 /
+  短耗时不唤醒 / 开关关闭不唤醒 / 能力失败静默且入库不受影响 / config_version 断言
+- 3 处变异验证：移除唤醒调用 → 2 红；群聊照旧公告 → 1 红；去掉耗时门槛 → 1 红
+- `pytest tests/` 545 passed；`test_file_reader.py` 全部通过
+- 测试环境：maibot-plugin-sdk 2.23.0（devkit venv）；该 venv 未装 jieba，BM25 走 bigram 兜底
 
 ---
 
