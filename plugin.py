@@ -4558,7 +4558,7 @@ class FileReaderPlugin(MaiBotPlugin):
 
     #: v1.11.2：宿主把一条消息序列化成「`<message msg_id=… user=…>` 头 + 正文」，
     #: 文件消息更狠——正文被拆成独立段，整条 item 长这样（真机 11-29 15:38 记录）：
-    #:     parts[0] = "<message msg_id=\"1760538762\" time=\"15:38:08\" user=\"用户B\">\n"
+    #:     parts[0] = "<message msg_id=\"1000000001\" time=\"15:38:08\" user=\"用户B\">\n"
     #:     parts[1] = "[文件] 附件，大小: 1190685"
     #: 旧版只取第一个非空 text part ⇒ 检索 query 变成那个头，零语义。
     _RE_MESSAGE_HEADER = re.compile(r"^<message\b[^>]*>\s*", re.IGNORECASE)

@@ -20,7 +20,7 @@
 需要装齐依赖的解释器（httpx / numpy / pdfminer / pypdfium2 / Pillow；jieba 可选）：
 
 ```bash
-PY=C:/Users/38160/Desktop/tools/maibot-devkit/.venv/Scripts/python.exe
+PY=<maibot-devkit>/.venv/Scripts/python.exe   # devkit 与本仓库同级时即 ../tools/maibot-devkit
 $PY -m pytest tests/ -q          # 600 项，约 50s
 $PY test_file_reader.py          # 86 项直跑，必须单独跑（门禁看不到它）
 $PY tests/smoke_test.py          # FakeHost 完整生命周期

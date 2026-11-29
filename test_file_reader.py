@@ -786,7 +786,7 @@ async def _test_plugin_hooks() -> None:
         session_id="backfill-session",
         conversation_id="backfill-session",
         stream_id="backfill-session",
-        fdata={"name": "附件", "napcat_message_id": "1556341576"},
+        fdata={"name": "附件", "napcat_message_id": "1000000001"},
     )
     await asyncio.sleep(0.05)
     backfill_replies = [

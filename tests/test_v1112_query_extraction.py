@@ -3,7 +3,7 @@
 
 真机证据（11-29 15:38 planner 记录 `request_items[32]`）：一条文件消息被宿主编成两段——
 
-    parts[0] = "<message msg_id=\"1760538762\" time=\"15:38:08\" user=\"用户B\">\\n"
+    parts[0] = "<message msg_id=\"1000000001\" time=\"15:38:08\" user=\"用户B\">\\n"
     parts[1] = "[文件] 附件，大小: 1190685"
 
 而 `_extract_last_user_query` 只取**第一个**非空 text part，于是检索 query 变成那个
@@ -51,7 +51,7 @@ def _msg_item(*texts: str) -> dict:
     }
 
 
-HEADER = '<message msg_id="1760538762" time="15:38:08" user="用户B">\n'
+HEADER = '<message msg_id="1000000001" time="15:38:08" user="用户B">\n'
 
 
 def _big_entry(name="附件", chunks=204,
