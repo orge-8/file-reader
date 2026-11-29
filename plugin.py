@@ -368,7 +368,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.11.3", description="配置版本（v1.11.3：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复占位名「附件」互相覆盖丢内容、扫描件 PDF 渲染前按图片上限截断并如实报告页数。v1.11.2：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="1.11.4", description="配置版本（v1.11.4：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。补 RAR/7z/bzip2/xz 魔数辨识给准确原因、失败通知补事实澄清并留投递日志。v1.11.3：仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复占位名「附件」互相覆盖丢内容、扫描件 PDF 渲染前按图片上限截断并如实报告页数。v1.11.2：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -4417,6 +4417,15 @@ class FileReaderPlugin(MaiBotPlugin):
             if bool(self.config.reader.silent_errors):
                 notice_text = self._take_notice(session_id)
                 if notice_text:
+                    # v1.11.4：投递此前无任何日志。真机 11-29 17:12 出现「文件嗅探
+                    # 失败，模型却回『收到了』」，无法判断是没投递还是投递了没理。
+                    # 记一条，名字与条数留痕。
+                    self.ctx.logger.info(
+                        "投递文件失败通知 %d 条（会话 %s）：%s",
+                        notice_text.count("[文件状态]"),
+                        session_id,
+                        notice_text.replace("\n", " | "),
+                    )
                     return self._inject_items(items, kwargs, notice_text, kind="notice")
 
             # 找当前会话的向量库
@@ -4716,7 +4725,13 @@ class FileReaderPlugin(MaiBotPlugin):
             if notice.get("delivered") or (now - float(notice.get("ts", 0)) > ttl):
                 continue
             notice["delivered"] = True
-            lines.append(f"[文件状态] 用户上传了《{notice.get('name')}》，读取失败：{notice.get('reason')}")
+            # v1.11.4：补一句事实澄清。真机 11-29 17:12：7.4MB 文件嗅探失败后，
+            # 模型在同一轮回复「这份七兆的收到了」——它把更早文件的内容当成了这份。
+            # 原文案「读取失败：X」只说状态，没说「这条消息是空的」，模型容易圆场。
+            lines.append(
+                f"[文件状态] 用户上传了《{notice.get('name')}》，读取失败：{notice.get('reason')}。"
+                "这条消息没有任何可读内容：不要声称已读到，也不要用更早文件的内容代替它。"
+            )
             keep.append(notice)
         if keep:
             self._file_notices[session_id] = keep

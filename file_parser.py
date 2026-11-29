@@ -1128,6 +1128,20 @@ def detect_format(path: str) -> tuple[str, str]:
         return "rtf", "magic"
     if head[:8] == _OLE_MAGIC:
         return "ole", "magic"
+    # v1.11.4：常见压缩包魔数。真机 11-29 17:12：7.4MB 的「附件」落进
+    # 「无法识别文件格式（无扩展名且内容嗅探未命中）」，用户看到这句话不知道该
+    # 怎么重发。插件只能读 zip（单层），RAR/7z/bzip2/xz 一律解不开——认出魔数
+    # 才能给「这是 RAR，请解包或改用 zip」这种可执行的原因。
+    # 不含 gzip：`.gz` 本就在 SUPPORTED_EXTENSIONS 里，把魔数映射成 "gz" 会让
+    # 无扩展名的 gzip 进入 handler 后在**内层**再报一次「无法识别」，比现状更绕。
+    if head.startswith(b"Rar!\x1a\x07"):
+        return "rar", "magic"
+    if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "7z", "magic"
+    if head.startswith(b"BZh"):
+        return "bzip2", "magic"
+    if head.startswith(b"\xfd7zXZ\x00"):
+        return "xz", "magic"
     if head.startswith(b"PK\x03\x04"):
         import zipfile
 
@@ -1165,6 +1179,10 @@ def detect_format(path: str) -> tuple[str, str]:
     return "", ""
 
 
+#: v1.11.4：嗅探得到、但插件解不开的压缩格式。名字与 RECOGNIZED_UNSUPPORTED 的键
+#: 保持一致，文案复用同一份，避免两处措辞漂移。
+ARCHIVE_UNSUPPORTED: frozenset = frozenset({"rar", "7z", "bzip2", "xz"})
+
 #: v1.10.0：图片扩展名。走 file 段送来的图片不解析内容——
 #: 真机 11-26 00:36 日志：群文件上传 png 一句「不支持的文件类型: .png」，
 #: 用户看不懂。这里只用于给**准确原因**，与「不识别独立图片消息」的设计一致。
@@ -1178,6 +1196,12 @@ _IMAGE_REJECT_REASON = (
 # 识别但没有（或不值得）解析器的格式：给出**准确原因**而不是乱码
 RECOGNIZED_UNSUPPORTED: dict[str, str] = {
     "rtf": "RTF 暂不支持（读出来是控制字乱码），请另存为 .docx 或 .txt 后重发",
+    # v1.11.4：压缩包。插件只支持 zip（单层解压），其余格式没有纯 Python 解码器，
+    # 与其报「无法识别」不如直接告诉用户怎么办。
+    "rar": "这是 RAR 压缩包，本插件不解压 RAR；请先解压再发其中的文件，或改用 zip（zip 支持单层解析）",
+    "7z": "这是 7z 压缩包，本插件不解压 7z；请先解压再发其中的文件，或改用 zip（zip 支持单层解析）",
+    "bzip2": "这是 bzip2 压缩包，本插件只支持 zip；请解压后重发，或改用 zip",
+    "xz": "这是 xz 压缩包，本插件只支持 zip；请解压后重发，或改用 zip",
     # v1.5.0：音频类拒绝原因与 fr_audio 保持单一来源（silk/amr/wma 明确拒绝）
     **AUDIO_RECOGNIZED_UNSUPPORTED,
     # v1.8.0：视频类拒绝原因与 fr_video 保持单一来源（flv/wmv/rmvb/ts/3gp 明确拒绝）。
@@ -1612,6 +1636,11 @@ def read_any_file_to_text(file_path: str, file_name: str = "") -> str:
     _img_ext = ext if ext in IMAGE_EXTENSIONS else (sniffed if sniffed in IMAGE_EXTENSIONS else "")
     if _img_ext:
         raise ValueError(f"{_IMAGE_REJECT_REASON}（{name}）")
+
+    # v1.11.4：嗅探出已知但解不开的压缩格式（扩展名可能退化成占位名「附件」）。
+    # 放在 ② 之前，否则会先落进「无法识别文件格式」这个没有行动建议的分支。
+    if sniffed in ARCHIVE_UNSUPPORTED:
+        raise ValueError(f"{RECOGNIZED_UNSUPPORTED[sniffed]}（{name}）")
 
     # ② 扩展名不可信（转发/改名/无扩展名）时以内容嗅探为准
     if not ext:
