@@ -20,11 +20,13 @@ import io
 import logging
 import os
 import re
+import zipfile
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -142,6 +144,130 @@ def _note(notes: Optional[list], text: str) -> None:
         sink.append(text)
 
 
+# ─── v1.10.0：媒体（图片）抽取旁路 ────────────────────────────────
+# 为什么用 ContextVar 而不是改返回值/签名：
+# `SUPPORTED_EXTENSIONS` 的表类型是 `Callable[[str], str]`（同步、只返回字符串），
+# 整个分派表都依赖这个签名。图片字节必须走**旁路**，不能改签名——那会破坏分派表。
+# 这里复刻 `collect_parse_notes` 的既有模式：`asyncio.to_thread` 会复制当前 context，
+# 所以在事件循环里 with 住的容器，在工作线程里的解析器同样可见，且并发文件互不串台。
+
+@dataclass
+class MediaCollector:
+    """一次解析中收集到的媒体。仅收集**字节 + 来源标注**，不做识别。
+
+    `used_bytes` 单独记账，不复用 `_ZipBudget`：后者注释明确写着
+    「只统计被读取的正文/XML，不计图片等媒体」。若让媒体挤进同一个池子，
+    一份正文很小的 docx 会因为内含大图而在解析中途被拒绝，正文与图片互相拖累。
+    """
+
+    images: list = field(default_factory=list)
+    used_bytes: int = 0
+    limit_bytes: int = 0  # 0 = 不限制
+    skipped: list = field(default_factory=list)  # [(来源, 原因)]
+
+    def add(self, data: bytes, ext: str, origin: str) -> bool:
+        """登记一张图；超出媒体预算返回 False 并记原因。"""
+        if self.limit_bytes and self.used_bytes + len(data) > self.limit_bytes:
+            self.skipped.append(
+                (origin, f"媒体总量超上限 {self.limit_bytes / 1024 / 1024:.0f}MB")
+            )
+            return False
+        # 延迟导入：file_parser 不依赖 fr_image（保持解析层独立可测），
+        # 但 ExtractedImage 是共享的数据结构，用同一个类避免两处定义漂移。
+        from fr_image import ExtractedImage
+
+        self.images.append(
+            ExtractedImage(data=data, fmt=_normalize_media_ext(ext), origin=origin, index=len(self.images))
+        )
+        self.used_bytes += len(data)
+        return True
+
+
+#: 抽取时认识的媒体扩展名（含明确不支持的，交给 fr_image 的 filter_reason 判）。
+#: 只收**可能会出现在 Office 包里的**，避免把 zip 里任意文件都当图试。
+_MEDIA_EXTS: frozenset = frozenset(
+    {"png", "jpg", "jpeg", "jpe", "jfif", "gif", "bmp", "webp", "tif", "tiff",
+     "emf", "wmf", "svg", "ico", "heic", "heif", "avif"}
+)
+
+_MEDIA_DIR_PATTERNS: dict[str, tuple[str, ...]] = {
+    "docx": ("word/media/",),
+    "pptx": ("ppt/media/",),
+    "xlsx": ("xl/media/",),
+    "odt": ("Pictures/",),
+    "odp": ("Pictures/",),
+    "ods": ("Pictures/",),
+}
+
+_MEDIA_PRESENT: ContextVar[Optional[MediaCollector]] = ContextVar(
+    "file_parser_media", default=None
+)
+
+
+def _normalize_media_ext(ext: str) -> str:
+    """扩展名规范化：`jpg`→`jpeg` 等由 fr_image 负责语义，这里只做小写与去点。"""
+    return str(ext or "").lstrip(".").lower()
+
+
+@contextmanager
+def collect_media(collector: MediaCollector) -> Iterator[None]:
+    """在当前上下文登记媒体收集器。
+
+    用法：
+        box = MediaCollector(limit_bytes=...)
+        with collect_media(box):
+            text = await asyncio.to_thread(read_any_file_to_text, path, name)
+        images = box.images
+    """
+    token = _MEDIA_PRESENT.set(collector)
+    try:
+        yield
+    finally:
+        _MEDIA_PRESENT.reset(token)
+
+
+def _media_sink() -> Optional[MediaCollector]:
+    return _MEDIA_PRESENT.get()
+
+
+def _collect_media_from_zip(
+    zf: Any, names: list[str], kind: str, budget_label: str
+) -> None:
+    """从 OOXML/ODF 包里抽 media 目录下的图片（不参与 `_ZipBudget` 的正文预算）。
+
+    图片**按需逐个解压**：用 `zf.open` 流式读到内存后立即交给收集器，
+    不在内存里同时持有全部图片。媒体总量由 `MediaCollector.limit_bytes` 控。
+    """
+    sink = _media_sink()
+    if sink is None:
+        return
+    prefixes = _MEDIA_DIR_PATTERNS.get(kind, ())
+    if not prefixes:
+        return
+    for name in sorted(names):
+        if not any(name.startswith(p) for p in prefixes):
+            continue
+        ext = _normalize_media_ext(name.rsplit(".", 1)[-1] if "." in name else "")
+        if ext not in _MEDIA_EXTS:
+            continue
+        info = zf.getinfo(name)
+        declared = int(getattr(info, "file_size", 0) or 0)
+        # 先按声明大小预检：避免「声明 500MB」的压缩炸弹被真的读进内存再判超限
+        if sink.limit_bytes and sink.used_bytes + declared > sink.limit_bytes:
+            sink.skipped.append(
+                (name, f"声明大小 {declared / 1024 / 1024:.1f}MB，媒体总量将超上限"
+                       f" {sink.limit_bytes / 1024 / 1024:.0f}MB")
+            )
+            continue
+        try:
+            with zf.open(name) as fh:
+                data = fh.read()
+        except (zipfile.BadZipFile, KeyError, OSError) as e:
+            sink.skipped.append((name, f"读取失败：{type(e).__name__}"))
+            continue
+        sink.add(data, ext, name)
+
+
 def pdf_engine_available() -> tuple[bool, bool]:
     """(pypdfium2 可用, pdfminer 可用)，供自检与状态命令使用。"""
     return (_pdfium is not None, extract_text is not None)
@@ -188,6 +314,8 @@ def _docx_from_zip(path: str) -> str:
     with zipfile.ZipFile(path) as zf:
         names = zf.namelist()
         budget = _ZipBudget("DOCX")
+        # v1.10.0：媒体旁路抽取（图片不参与上面的正文预算，见 MediaCollector 说明）
+        _collect_media_from_zip(zf, names, "docx", "DOCX")
         parts = [n for n in names if n == "word/document.xml"]
         # 页眉页脚作为补充内容
         parts += sorted(n for n in names if n.startswith("word/header") or n.startswith("word/footer"))
@@ -236,6 +364,8 @@ def _xlsx_from_zip(path: str) -> str:
     with zipfile.ZipFile(path) as zf:
         names = zf.namelist()
         budget = _ZipBudget("XLSX")
+        # v1.10.0：媒体旁路（表格里图片较少，总量仍受 MediaCollector 约束）
+        _collect_media_from_zip(zf, names, "xlsx", "XLSX")
 
         shared: list[str] = []
         if "xl/sharedStrings.xml" in names:
@@ -292,12 +422,16 @@ def _pptx_from_zip(path: str) -> str:
 
     a = f"{{{_NS_A}}}"
     with zipfile.ZipFile(path) as zf:
-        slides = [n for n in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)]
+        names = zf.namelist()
+        slides = [n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)]
         slides.sort(key=_ooxml_slide_or_sheet_order)
         if not slides:
             raise RuntimeError("找不到幻灯片，可能不是有效的 pptx")
         out: list[str] = []
         budget = _ZipBudget("PPTX")
+        # v1.10.0：媒体旁路。ppt/media 按 slide 序号排序抽取，
+        # 首期不做 rels 对齐（D3 裁决：图片描述统一附在正文之后）。
+        _collect_media_from_zip(zf, names, "pptx", "PPTX")
         for i, name in enumerate(slides, 1):
             root = _parse_xml(budget.read(zf, name))
             texts: list[str] = []
@@ -690,6 +824,19 @@ def _read_gz(path: str) -> str:
                             "上限（reader.max_uncompressed_mb），已拒绝以防止压缩炸弹"
                         )
                     out_f.write(chunk)
+        # v1.10.0：内层是图片时不走同步解析入口（那里对图片一律拒绝），
+        # 改为交媒体旁路——否则「shot.png.gz」会得到一句「这是图片文件，请直接发」，
+        # 而用户明明已经把它发过来了。没有收集器（图片通道关闭）时保持旧行为：
+        # 明确拒绝并给可操作提示，不静默失败。
+        if get_extension(inner) in IMAGE_EXTENSIONS:
+            sink = _media_sink()
+            if sink is not None:
+                with open(tmp_path, "rb") as inner_f:
+                    data = inner_f.read()
+                if sink.add(data, get_extension(inner), f"gz 内层 {inner}"):
+                    _note(None, f"GZ 内层是图片（{inner}），已按图片识别")
+                    return ""
+            raise ValueError(f"{_IMAGE_REJECT_REASON}（{inner}，来自 gz）")
         return read_any_file_to_text(tmp_path, inner)
     except OSError as e:
         raise RuntimeError(f"gzip 解压失败：{e}") from e
@@ -698,6 +845,160 @@ def _read_gz(path: str) -> str:
             os.remove(tmp_path)
         except OSError:
             pass
+
+
+def _read_zip(path: str) -> str:
+    """zip 压缩包（v1.10.0，D8=A）：**单层**处理成员，不递归。
+
+    覆盖的真实场景：群里有人把一堆截图打包发上来。这类包通常是一层、全是图片。
+    **不递归**是明确取舍：嵌套 zip 是压缩炸弹的典型载体，做完要额外写深度限制 +
+    累计字节 + 路径穿越防护，收益与成本不成比例。遇到嵌套成员直接记一条「跳过」，
+    不给用户「看起来成功了但里面没读」的错觉。
+
+    成员分四类处理：
+      1. 图片（png/jpg/…）→ 交媒体收集器，走 VLM；
+      2. 嵌套压缩包 → 跳过并计数（不递归）；
+      3. 音视频 → 跳过并说明（走插件侧异步通道才能读，解析层拿不到配置）；
+      4. 文档类（且在同一分派表里）→ 解到临时文件复用既有解析器，文本聚合。
+
+    所有「实际读取字节」计入 `_MAX_UNCOMPRESSED_BYTES`（与 gz 同一套预算），
+    防止压缩炸弹。
+    """
+    import tempfile
+
+    if not zipfile.is_zipfile(path):
+        raise RuntimeError("不是有效的 zip 压缩包（可能已损坏，或只是改名的其他文件）")
+
+    texts: list[str] = []
+    member_notes: list[str] = []
+    used = 0
+    nested: list[str] = []
+    skipped_kinds: dict[str, int] = {}
+    doc_ok = 0
+    image_ok = 0
+    sink = _media_sink()
+
+    # 音视频应走各自的异步通道，但那需要插件侧配置（base_url/api_key），
+    # 解析层拿不到，所以这里只登记跳过并说明该怎么做。
+    # 注意 AUDIO_EXTENSIONS 是 dict（扩展名→格式说明），VIDEO_EXTENSIONS 是 frozenset，
+    # 不能直接 `|`，统一用 set() 转换。
+    media_async = set(AUDIO_EXTENSIONS) | set(VIDEO_EXTENSIONS)
+
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename
+            # 路径穿越防护：绝对路径与 .. 一律跳过（虽然只解到临时目录，仍不信任成员名）
+            if name.startswith(("/", "\\")) or ".." in Path(name).parts:
+                skipped_kinds["不安全路径"] = skipped_kinds.get("不安全路径", 0) + 1
+                continue
+            ext = _normalize_media_ext(name.rsplit(".", 1)[-1] if "." in name else "")
+
+            # ① 图片 → 媒体旁路
+            if ext in _MEDIA_EXTS:
+                if sink is None:
+                    key = "图片（未启用图片识别）"
+                    skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
+                    continue
+                declared = int(getattr(info, "file_size", 0) or 0)
+                if sink.limit_bytes and sink.used_bytes + declared > sink.limit_bytes:
+                    sink.skipped.append((name, "媒体总量超上限"))
+                    key = "图片（超媒体预算）"
+                    skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
+                    continue
+                try:
+                    with zf.open(name) as fh:
+                        data = fh.read()
+                except (zipfile.BadZipFile, KeyError, OSError) as e:
+                    sink.skipped.append((name, f"读取失败：{type(e).__name__}"))
+                    continue
+                if sink.add(data, ext, name):
+                    image_ok += 1
+                continue
+
+            # ② 嵌套压缩包 → 明确跳过（不递归）
+            if ext == "zip":
+                nested.append(name)
+                continue
+
+            # ③ 音视频 → 明确跳过
+            if ext in media_async:
+                key = "音视频（需在聊天中单独发送）"
+                skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
+                continue
+
+            # ④ 文档类 → 解到临时文件复用既有解析器
+            if ext in SUPPORTED_EXTENSIONS and ext != "gz":
+                declared = int(getattr(info, "file_size", 0) or 0)
+                if _MAX_UNCOMPRESSED_BYTES and used + declared > _MAX_UNCOMPRESSED_BYTES:
+                    key = "超出解压预算"
+                    skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
+                    continue
+                fd, tmp = tempfile.mkstemp(suffix=f".{ext}")
+                try:
+                    with os.fdopen(fd, "wb") as out:
+                        with zf.open(name) as src:
+                            while True:
+                                chunk = src.read(1024 * 256)
+                                if not chunk:
+                                    break
+                                used += len(chunk)
+                                if _MAX_UNCOMPRESSED_BYTES and used > _MAX_UNCOMPRESSED_BYTES:
+                                    raise RuntimeError(
+                                        f"zip 解压后累计超过 "
+                                        f"{_MAX_UNCOMPRESSED_BYTES / 1024 / 1024:.0f}MB 上限"
+                                        "（reader.max_uncompressed_mb），已拒绝以防止压缩炸弹"
+                                    )
+                                out.write(chunk)
+                    try:
+                        # 递归调用会重入挂在 context 上的媒体收集器：嵌套 docx 里的图
+                        # 也会被收集，符合「包里文档该读全」的预期。深度只有一层，
+                        # 因为嵌套 zip 在上面已经被拒绝。
+                        body = read_any_file_to_text(tmp, name)
+                    except (ValueError, RuntimeError) as e:
+                        key = "成员解析失败"
+                        skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
+                        member_notes.append(f"{name}: {e}")
+                        continue
+                    if body.strip():
+                        texts.append(f"── {name} ──\n{body}")
+                        doc_ok += 1
+                finally:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                continue
+
+            # ⑤ 其余 → 归类计数（不逐条刷日志，只给汇总）
+            key = f".{ext}" if ext else "无扩展名"
+            skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
+
+    summary: list[str] = []
+    if doc_ok:
+        summary.append(f"读取 {doc_ok} 个文档成员")
+    if image_ok:
+        summary.append(f"提取 {image_ok} 张图片")
+    if nested:
+        shown = "、".join(nested[:3])
+        summary.append(
+            f"跳过 {len(nested)} 个嵌套压缩包（{shown}{'…' if len(nested) > 3 else ''}）"
+        )
+    if skipped_kinds:
+        parts = "、".join(f"{k}×{v}" for k, v in list(skipped_kinds.items())[:5])
+        summary.append(f"其余跳过：{parts}")
+    if summary:
+        _note(None, "ZIP：" + "；".join(summary))
+    for n in member_notes[:5]:
+        _note(None, f"ZIP 成员：{n}")
+
+    if not texts and not image_ok:
+        raise RuntimeError(
+            "压缩包里没有可读内容（未找到文档或图片成员）。"
+            "本插件只处理单层 zip，嵌套压缩包与音视频不会读取"
+        )
+    return "\n\n".join(texts)
 
 
 def _read_legacy_office(path: str, kind: str) -> str:
@@ -801,6 +1102,10 @@ def detect_format(path: str) -> tuple[str, str]:
                     return "xlsx", "zip"
                 if "content.xml" in names:
                     return "odt", "zip"
+                # v1.10.0：普通 zip（既不是 epub/odt 也不是任何 OOXML 包）。
+                # 放在最后判定：真实的 docx/xlsx/pptx/odt 上面都已命中，
+                # 落到这里的就是用户打包的普通压缩包（截图包等）。
+                return "zip", "zip"
         except (zipfile.BadZipFile, OSError):
             return "", ""
     return "", ""
@@ -860,6 +1165,102 @@ def _pdfium_extract(path: str, max_pages: int, notes: Optional[list] = None) -> 
         pdf.close()
 
 
+_PIL_AVAILABLE = None
+
+
+def pil_available() -> bool:
+    """Pillow 是否可用（v1.10.0）：PDF 扫描件页渲染 + 图片压缩共用这一道探测。
+
+    **Pillow 自 v1.10.0 起已是 manifest 声明的硬依赖**（图片送模型前压缩需要它：
+    长边缩放 + WebP 编码没有标准库替代）。所以这里不再是「为了一个可选分支值不值
+    引入 12MB C 扩展」的取舍，而是**手工部署装漏**的防线：有人把插件目录拷进
+    plugins 却没跑 pip，缺库时应当「扫描件整页渲染不可用 + 压缩跳过（原图直送）」，
+    而不是让整个插件 import 失败。正常通过插件市场安装的环境里这里恒为 True。
+    """
+    global _PIL_AVAILABLE
+    if _PIL_AVAILABLE is None:
+        try:
+            import PIL.Image  # noqa: F401
+
+            _PIL_AVAILABLE = True
+        except Exception:  # noqa: BLE001
+            _PIL_AVAILABLE = False
+    return bool(_PIL_AVAILABLE)
+
+
+def pdf_page_render_available() -> bool:
+    """PDF 页渲染能力（需要 pypdfium2 + Pillow 同时可用）。"""
+    return _pdfium is not None and pil_available()
+
+
+def _pdfium_render_pages(
+    path: str, max_pages: int, collector: "MediaCollector", notes: Optional[list] = None
+) -> int:
+    """扫描件兜底（v1.10.0，D2 裁决）：整页渲染成 PNG 交给媒体收集器。
+
+    为什么**只在文本提取为空时**才渲染：
+    一页一张图 = 一次 VLM 调用。图文混排的 PDF 如果也渲染，50 页就是 50 次调用，
+    成本失控。代价是「有文字也有重要图表」的 PDF 里图仍然丢失——这是明确放弃的场景。
+
+    为什么保持 72 DPI：
+    pypdfium2 的 `render()` 默认按 72 DPI，一页 A4 约 620×877。提高到 150 DPI
+    字节数涨 4 倍，而 VLM 对 72 DPI 的文字扫描件识别率已够用。若实测不够再调。
+
+    ⚠️ **待办（不在 v1.10.0）**：照片型扫描页在 72 DPI 下 PNG 约 1.36MB，已逼近
+    单张 2MB 上限且细节不足；同样一页改 150 DPI + JPEG q85 只有 894KB，像素却多 4 倍。
+    下版应按页类型分流（文字页保 72 DPI PNG、照片页走 150 DPI JPEG），
+    而不是一刀切。用户已明确本版不动这一处（D17）。
+
+    页数先受 `pdf_max_pages` 约束，再由 `MediaCollector.limit_bytes` 与
+    `max_images_per_file` 约束（后者在 fr_image.prepare_candidates 里）。
+    返回实际渲染的张数。
+    """
+    if _pdfium is None:
+        return 0
+    if not pil_available():
+        _note(
+            notes,
+            "扫描件 PDF 无法按图片识别：需要 Pillow（pypdfium2 只能渲染位图，转 PNG 依赖 PIL）。",
+        )
+        return 0
+    rendered = 0
+    pdf = _pdfium.PdfDocument(path)
+    try:
+        total = len(pdf)
+        limit = total if max_pages <= 0 else min(total, max_pages)
+        for i in range(limit):
+            page = pdf[i]
+            try:
+                bitmap = page.render(scale=1)  # scale=1 ⇒ 72 DPI，不要再放大
+                try:
+                    pil_image = bitmap.to_pil()
+                    buf = io.BytesIO()
+                    pil_image.save(buf, format="PNG", optimize=True)
+                    data = buf.getvalue()
+                except Exception as e:  # noqa: BLE001  to_pil 依赖 PIL，缺失时降级
+                    _note(notes, f"PDF 第 {i + 1} 页渲染失败（{type(e).__name__}），无法按图片识别")
+                    break
+                finally:
+                    try:
+                        bitmap.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                page.close()
+            if not collector.add(data, "png", f"第 {i + 1} 页"):
+                break
+            rendered += 1
+        if limit < total:
+            _note(
+                notes,
+                f"PDF 共 {total} 页（扫描件/无文字），已只渲染前 {limit} 页"
+                f"（reader.pdf_max_pages={max_pages}）",
+            )
+    finally:
+        pdf.close()
+    return rendered
+
+
 def _read_pdf(path: str, notes: Optional[list] = None) -> str:
     """PDF 解析：pypdfium2 优先 → pdfminer 兜底 → 双失败报两个引擎的原因。
 
@@ -879,7 +1280,18 @@ def _read_pdf(path: str, notes: Optional[list] = None) -> str:
         else:
             if text.strip():
                 return text
-            # 空文本 = 纯扫描件/图片型 PDF：直接给准确原因，pdfminer 也提不出来
+            # v1.10.0（D2）：文本为空 ⇒ 可能是扫描件。若开着图片通道就整页渲染，
+            # 交给 VLM 出描述；否则保持旧行为（给准确原因，不静默失败）。
+            sink = _media_sink()
+            if sink is not None:
+                rendered = _pdfium_render_pages(path, max_pages, sink, notes)
+                if rendered:
+                    _note(
+                        notes,
+                        f"PDF 无文字层，已按图片识别前 {rendered} 页"
+                        "（扫描件；图文混排 PDF 的图仍不识别）",
+                    )
+                    return ""  # 正文为空，内容全部来自图片描述
             raise RuntimeError(
                 "PDF 未提取到任何文字，可能是扫描件或图片型 PDF（本插件不含 OCR，"
                 "如需识别图片文字请先用工具转成文本再发）"
@@ -1076,6 +1488,8 @@ SUPPORTED_EXTENSIONS: dict[str, Callable[[str], str]] = {
     "rst": _read_txt,
     "bib": _read_txt,
     "gz": _read_gz,
+    # v1.10.0：zip 单层（D8=A）。成员里的文档与图片会被读取，嵌套压缩包不递归。
+    "zip": _read_zip,
 }
 
 
@@ -1173,9 +1587,10 @@ def describe_supported_types() -> str:
     /file_status 与 README 两边还不一致。现在只写**真能读**的。
     """
     return (
-        "pdf/docx/odt/epub/eml, xlsx/ods/csv, pptx/odp, html/ipynb/gz, "
+        "pdf/docx/odt/epub/eml, xlsx/ods/csv, pptx/odp, html/ipynb/gz/zip, "
         "代码与文本(py/java/cpp/js/ts/css/go/rs/sh/md/json/yaml/txt/srt/xml...), "
         "ini/env/toml/log/sql, "
         "音频(mp3/wav/flac/ogg/m4a/aac，需配置 [audio] 音频理解模型，v1.5.0), "
-        "视频(mp4/mov/m4v/avi/mkv/webm，需配置 [video] 视频理解模型，v1.8.0)"
+        "视频(mp4/mov/m4v/avi/mkv/webm，需配置 [video] 视频理解模型，v1.8.0), "
+        "内嵌图片(docx/pptx/xlsx/zip 内的图片与扫描件 PDF 按页，v1.10.0)"
     )

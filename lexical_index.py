@@ -9,8 +9,18 @@ BM25 补的正是这一路。两路分数量纲不同（余弦 0~1 vs BM25 无�
 
 设计取舍
 --------
-- **不引 jieba**：插件跑在 MaiBot 的独立子进程里，装库要找准那个 python.exe，
+- **默认仍不引 jieba**：插件跑在 MaiBot 的独立子进程里，装库要找准那个 python.exe，
   成本高风险大。中文按二元组切（「第三章」→ 第三/三章）不需要词典。
+  v1.10.0 起 jieba 作为**可选开关**（`tokenizer="jieba"`）：它多占约 48MB 常驻、
+  分词慢约 8 倍，但能切出「第三章 / 注意力 / 机制」这类真词，token 数降约 24%
+  （BM25 倒排表随之变小）。实测数据见 CHANGELOG v1.10.0。
+- **jieba 必须延迟导入**：`import jieba` 会拉起约 48MB 的 FREQ 词典，若放在模块顶层，
+  默认配置下也会吃这笔内存，等于开关失效。只在 `mode=="jieba"` 时导入（`_ensure_jieba`）。
+- **初始化必须预热、不能阻塞**：`jieba.initialize()` 是同步阻塞约 1.7 秒（首次建缓存
+  可达数秒）。不能放在模块顶层（卡插件加载），也不能放在 BLOCKING hook（用户可感知）。
+  正确做法是插件启动时起后台任务在 `to_thread` 里预热，预热完成前一律走二元组兜底。
+- **两套分词产出的索引互不兼容**：但本插件索引**不落盘**（会话生命周期内才存在），
+  所以切换开关只需下次入库生效，无需重建——这一点与常见 BM25 实现不同。
 - **英文标识符同时保留整体与子词**：查 `read_any_file_to_text` 能整体命中，
   查 `file` 也能命中。
 - **内存护栏（v1.6.0 强化）**：postings 用 `array('I')` 扁平存放
@@ -24,6 +34,7 @@ import heapq
 import math
 import re
 import sys
+import threading
 from array import array
 from typing import Any
 
@@ -35,20 +46,84 @@ _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:[._-][A-Za-z0-9_]+)*|[0-9]+")
 _SUBSPLIT = re.compile(r"[._\-]")
 
+# BM25 只对**词**建索引：标点、空白、纯符号不产生 token。
+# 二元组方案靠「滑动窗口切所有 CJK 片段」天然跳过标点；jieba 走 `cut` 会把
+# 「，」「。」这类单独切出来，必须在切完后再滤一遍，否则倒排表里塞满无信息量的
+# 单字符标点（还占 token 预算）。这个正则只保留「含至少一个字母/数字/汉字」的片段。
+_HAS_WORD = re.compile(r"[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]")
+
 K1 = 1.2
 B = 0.75
 
+# ─── 分词器状态（v1.10.0） ──────────────────────────────────────
+# 模块级单例。用 threading.Lock 而不是 asyncio.Lock：tokenize() 是同步纯函数，
+# 会被 `asyncio.to_thread` 里的建索引流程调用（在别的线程），asyncio 原语跨线程不安全。
+_JIEBA: Any = None
+_JIEBA_READY = False
+_JIEBA_ERROR = ""
+_JIEBA_LOCK = threading.Lock()
+_TOKENIZER_MODE = "bigram"
 
-def tokenize(text: str) -> list[str]:
-    """分词：CJK 走二元组，英文/数字走标识符（整体 + 子词）。
 
-    >>> tokenize("第三章")
-    ['第三', '三章']
-    >>> tokenize("read_any_file_to_text")
-    ['read_any_file_to_text', 'read', 'any', 'file', 'to', 'text']
+def set_tokenizer_mode(mode: str) -> None:
+    """切换分词模式（`bigram` / `jieba`）。由插件加载/热重载时调用。
+
+    非法值一律回落 bigram —— 配置写错不该让入库整条链路崩。
     """
-    if not text:
-        return []
+    global _TOKENIZER_MODE
+    normalized = str(mode or "").strip().lower()
+    _TOKENIZER_MODE = "jieba" if normalized == "jieba" else "bigram"
+
+
+def get_tokenizer_mode() -> str:
+    """当前分词模式。"""
+    return _TOKENIZER_MODE
+
+
+def jieba_state() -> tuple[bool, str]:
+    """(是否可用, 不可用原因)。供自检与 /file_status 输出。"""
+    if _TOKENIZER_MODE != "jieba":
+        return False, "未启用（tokenizer=bigram）"
+    if _JIEBA_READY:
+        return True, ""
+    return False, _JIEBA_ERROR or "尚未预热完成（暂用二元组兜底）"
+
+
+def _ensure_jieba() -> Any:
+    """惰性导入并初始化 jieba；失败返回 None 并记下原因。
+
+    **只在 mode=="jieba" 时才会走到这里**——这是 v1.10.0「默认不引 jieba」的关键：
+    模块顶层不 import，默认配置下 jieba 一个字节的词典都不会加载。
+    """
+    global _JIEBA, _JIEBA_READY, _JIEBA_ERROR
+    if _JIEBA_READY:
+        return _JIEBA
+    with _JIEBA_LOCK:
+        if _JIEBA_READY:
+            return _JIEBA
+        if _JIEBA_ERROR:
+            return None
+        try:
+            import jieba  # type: ignore  # 延迟导入：见模块顶部说明
+
+            jieba.setLogLevel(60)  # 关掉 "Building prefix dict" 之类的中文日志
+            jieba.initialize()
+            _JIEBA = jieba
+            _JIEBA_READY = True
+            return _JIEBA
+        except Exception as e:  # noqa: BLE001  # 缺包/词典损坏/权限不足都走这里
+            _JIEBA_ERROR = f"{type(e).__name__}: {e}"
+            return None
+
+
+def prewarm_async_friendly() -> bool:
+    """预热入口（供插件在后台线程里调用）。返回是否可用。"""
+    if _TOKENIZER_MODE != "jieba":
+        return False
+    return _ensure_jieba() is not None
+
+
+def _tokenize_bigram(text: str) -> list[str]:
     tokens: list[str] = []
     for m in _CJK.finditer(text):
         run = m.group()
@@ -62,6 +137,47 @@ def tokenize(text: str) -> list[str]:
         if any(ch in word for ch in "._-"):
             tokens.extend(t for t in _SUBSPLIT.split(word) if t)
     return tokens
+
+
+def _tokenize_jieba(text: str) -> list[str]:
+    """jieba 词级切分；未预热成功时**静默退回二元组**（不阻塞、不报错）。
+
+    退回而不是抛异常的理由：分词失败只影响检索精度，不能因为在建索引线程里
+    抛错导致整个文件的 chunk 入库失败。调用方已在入库前预热，正常不会走到退回分支。
+    """
+    jieba = _ensure_jieba()
+    if jieba is None:
+        return _tokenize_bigram(text)
+    tokens = [
+        # lower() 与二元组路径保持一致：BM25 是大小写不敏感的检索语义
+        w.lower()
+        for w in jieba.cut(text, cut_all=False, HMM=True)
+        if _HAS_WORD.search(w)
+    ]
+    # 英文标识符仍补上「整体 + 子词」：jieba 会把 read_any_file_to_text 切碎，
+    # 而文件检索场景里「整体命中函数名」正是 BM25 的核心价值。
+    for m in _IDENT.finditer(text):
+        word = m.group().lower()
+        if word not in tokens:
+            tokens.append(word)
+        if any(ch in word for ch in "._-"):
+            tokens.extend(t for t in _SUBSPLIT.split(word) if t and t not in tokens)
+    return tokens
+
+
+def tokenize(text: str) -> list[str]:
+    """分词：按 `_TOKENIZER_MODE` 分派（默认 CJK 二元组）。
+
+    >>> tokenize("第三章")
+    ['第三', '三章']
+    >>> tokenize("read_any_file_to_text")
+    ['read_any_file_to_text', 'read', 'any', 'file', 'to', 'text']
+    """
+    if not text:
+        return []
+    if _TOKENIZER_MODE == "jieba":
+        return _tokenize_jieba(text)
+    return _tokenize_bigram(text)
 
 
 class LexicalIndex:

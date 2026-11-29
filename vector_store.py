@@ -44,6 +44,7 @@ class EmbeddingFailed(RuntimeError):
         source_chars: int,
         is_audio: bool,
         is_video: bool = False,
+        is_image: bool = False,
     ) -> None:
         super().__init__(str(cause))
         self.cause = cause
@@ -51,6 +52,7 @@ class EmbeddingFailed(RuntimeError):
         self.source_chars = source_chars
         self.is_audio = is_audio
         self.is_video = is_video
+        self.is_image = is_image
 
 
 @dataclass
@@ -89,6 +91,10 @@ class FileEntry:
     # 明确告知「已看过并转成理解文本」——与 is_audio 同理（v1.5.1 真机教训：
     # 不说清楚媒体已被理解过，planner 会按「视频不可能有文本」自我否定）。
     is_video: bool = False
+    # v1.10.0：文本来自图片理解模型（VLM 对一张图片的描述）。`file` 段直送的图片
+    # 整份都是描述（正文为空），Planner 公告若把它当普通文档说「已读入文件」，
+    # 模型会以为自己读到的是文字材料而不敢谈画面内容——与 is_audio 同一个坑。
+    is_image: bool = False
 
     def __post_init__(self) -> None:
         if not self.last_used:
@@ -205,6 +211,7 @@ class VectorStore:
         *,
         is_audio: bool = False,
         is_video: bool = False,
+        is_image: bool = False,
         budget_bytes: Optional[int] = None,
         other_bytes: int = 0,
         lexical_token_budget: int = 0,
@@ -232,6 +239,7 @@ class VectorStore:
                 source_chars=len(content),
                 is_audio=is_audio,
                 is_video=is_video,
+                is_image=is_image,
                 budget_bytes=budget_bytes,
                 other_bytes=other_bytes,
                 lexical_token_budget=lexical_token_budget,
@@ -244,7 +252,7 @@ class VectorStore:
             raise
         except RuntimeError as e:
             # embedding 返回空/异常：带上已经切好的 chunks，由插件落成重试包
-            raise EmbeddingFailed(e, chunks, len(content), is_audio, is_video) from e
+            raise EmbeddingFailed(e, chunks, len(content), is_audio, is_video, is_image) from e
         if timing is not None:
             timing["total"] = time.perf_counter() - t_begin
         return entry
@@ -257,6 +265,7 @@ class VectorStore:
         source_chars: int = 0,
         is_audio: bool = False,
         is_video: bool = False,
+        is_image: bool = False,
         budget_bytes: Optional[int] = None,
         other_bytes: int = 0,
         lexical_token_budget: int = 0,
@@ -273,7 +282,7 @@ class VectorStore:
         try:
             vectors = await self._embed(chunks)
         except Exception as e:  # noqa: BLE001
-            raise EmbeddingFailed(e, chunks, source_chars, is_audio, is_video) from e
+            raise EmbeddingFailed(e, chunks, source_chars, is_audio, is_video, is_image) from e
         t_embedded = time.perf_counter()
 
         if np is not None:
@@ -294,6 +303,7 @@ class VectorStore:
             chunk_overlap=int(getattr(self._chunker, "chunk_overlap", 0) or 0),
             is_audio=bool(is_audio),
             is_video=bool(is_video),
+            is_image=bool(is_image),
         )
         await asyncio.to_thread(
             self._commit_entry,

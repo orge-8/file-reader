@@ -70,7 +70,9 @@ EXPECTED_COMPONENTS = {
 
 #: manifest 里必须声明的运行时依赖。pdfminer.six 是 review 项：
 #: PDF 没有标准库降级路径，描述里又把它列为核心能力，漏声明会导致"装完开箱读不了 PDF"。
-REQUIRED_DEPENDENCIES = {"numpy", "httpx", "pdfminer.six", "mutagen"}
+#: Pillow（v1.10.0）：图片压缩必须它；漏声明会让压缩静默降级成「原图直送」，
+#: 超大图全部走「超过单张上限」的拒绝路径——功能看似在、实际全废。
+REQUIRED_DEPENDENCIES = {"numpy", "httpx", "pdfminer.six", "mutagen", "Pillow"}
 
 #: 应当被安全策略拒绝的 URL——全部来自"群里谁都能发出来"的消息正文。
 INTERNAL_URLS = [
@@ -243,6 +245,15 @@ def check_manifest_matches_reality() -> list[str]:
             failures.append(f"manifest 声明了 {package}，但代码里找不到 {marker}")
     if "import mutagen" not in audio_src:
         failures.append("manifest 声明了 mutagen，但 fr_audio.py 里找不到 import mutagen")
+
+    # Pillow（v1.10.0）：压缩模块用延迟导入，所以查的是「从 PIL 导入」而不是
+    # 顶层 `import PIL`；顺带要求压缩模块真的被 plugin 接上了线——
+    # 声明了依赖却没人调用，等于白装一个 C 扩展。
+    compress_src = (PLUGIN_DIR / "fr_image_compress.py").read_text(encoding="utf-8")
+    if "from PIL import" not in compress_src:
+        failures.append("manifest 声明了 Pillow，但 fr_image_compress.py 里找不到 from PIL import")
+    if "fr_image_compress" not in plugin_src:
+        failures.append("fr_image_compress 没有被 plugin.py 引用（压缩不会生效）")
 
     # 描述里承诺的能力必须有实现路径
     if "pdf" not in str(manifest.get("description", "")).lower():

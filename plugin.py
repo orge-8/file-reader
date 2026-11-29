@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Iterable, Optional
+from typing import Any, Callable, ClassVar, Iterable, Literal, Optional
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 # 补 sys.path，让同目录辅助模块可导入（runtime-gotchas 5.2）
@@ -57,16 +57,22 @@ from maibot_sdk.types import (  # noqa: E402
 from chunker import RecursiveCharacterChunker  # noqa: E402
 import fr_audio  # noqa: E402  （v1.5.0 音频理解；模块引用而非 from-import，便于测试替换）
 import fr_video  # noqa: E402  （v1.8.0 视频理解；同上）
+import fr_image  # noqa: E402  （v1.10.0 内嵌图片视觉通道；同上）
+import fr_image_compress  # noqa: E402  （v1.10.0 送模型前压缩；同上）
 from file_parser import (  # noqa: E402
+    MediaCollector,
+    collect_media,
     collect_parse_notes,
     describe_supported_types,
     get_extension,
     pdf_engine_available,
+    pdf_page_render_available,
     read_any_file_to_text,
     set_parse_limits,
     set_pdf_max_pages,
 )
 from lexical_index import apply_relevance_gate, rrf_fuse  # noqa: E402
+import lexical_index  # noqa: E402  # v1.10.0：分词模式与 jieba 预热需要模块级访问
 from vector_store import EmbeddingFailed, MemoryBudgetExceeded, SessionStore  # noqa: E402
 
 # v1.1.0：降级文本解析正则提到模块级预编译（每次 hook 现编译是无谓开销）
@@ -92,6 +98,12 @@ class _DownloadTooLargeError(Exception):
     def __init__(self, size_bytes: float) -> None:
         super().__init__(f"download exceeds limit: {size_bytes:.0f} bytes")
         self.size_mb = size_bytes / 1024 / 1024
+
+
+#: v1.10.0：图片通道自检用的 1×1 PNG（67 字节，硬编码避免运行时造数据）。
+_SELF_CHECK_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="
+)
 
 
 # ─── URL 下载校验（v1.2.0 SSRF 防护） ────────────────────────────
@@ -355,7 +367,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.10.0", description="配置版本（v1.10.0：图片识别与二进制防护，无新增配置键，仅版本标记对齐；v1.9.2：纯音频 MP4 轨道嗅探修复；v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="1.10.0", description="配置版本（v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer，均带默认值；图片识别、会话隔离、zip 单层、二进制防护同属一版。存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -451,6 +463,15 @@ class ReaderConfig(PluginConfigBase):
     retrieve_min_score: float = Field(default=0.15, description="向量相关度绝对下限：余弦低于此值的候选在融合前丢弃（只作用于有向量分的候选，纯词法命中不受影响）；0 = 关闭")
     retrieve_min_ratio: float = Field(default=0.5, description="融合后相对下限：低于 Top1 分数该比例的结果丢弃；0 = 关闭")
     query_rewrite_enabled: bool = Field(default=True, description="追问改写（v1.3.0）：「那第三章呢」这类指代/短问补回上一问再检索；纯规则实现，不调 LLM（BLOCKING hook 只有 11s 预算）")
+    tokenizer: str = Field(
+        default="bigram",
+        description=(
+            "BM25 分词器（v1.10.0）：bigram=中文按二元组切分，零依赖（默认）；"
+            "jieba=按中文词切分，检索精度更高（「第三章」「注意力」能整体命中）但多占约 48MB "
+            "常驻内存、分词慢约 8 倍。切换后对**之后新入库**的文件生效；索引不落盘，无需重建。"
+            "jieba 未安装或初始化失败时自动退回 bigram（日志会记一条原因）"
+        ),
+    )
     # ── v1.3.0 生命周期与回执 ──
     ack_min_chars: int = Field(default=0, description="入库回执阈值（原文字符数，0 = 不发回执，默认关闭）：仅在超大文件确实需要露头时开启，达到该值（或处理耗时 ≥ 30s）会额外发一条「已读取《X》，共 N 段」。注意这条是插件直接发出的独立消息，会与人格化回复并列出现")
     parse_notice_ttl: int = Field(default=600, description="解析失败通知的存活秒数（v1.3.0）：失败原因注入给模型（不发群消息），TTL 内只注入一次")
@@ -644,6 +665,137 @@ class VideoConfig(PluginConfigBase):
     )
 
 
+class ImageConfig(PluginConfigBase):
+    """文件内嵌图片的视觉理解配置（v1.10.0）。
+
+    与音频/视频通道的关键差异：**不引入 base_url/api_key/model**。
+    图片走宿主自己的 `llm.generate(task_name="vlm")`——宿主已配好
+    `model_task_config.vlm`，插件再要一套 key 是重复配置且容易配错。
+    所以这一节只有「开关 + 闸门 + 任务名」三类字段。
+    """
+
+    __ui_label__ = "图片理解"
+    __ui_icon__ = "image"
+    __ui_order__ = 6
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "是否识别文件内嵌图片（docx/pptx/xlsx 里的图、扫描件 PDF 整页、zip 内图片、"
+            "file 段直送的图片文件）。关闭后这些图一律跳过，正文照常解析"
+        ),
+    )
+    task_name: str = Field(
+        default="vlm",
+        description=(
+            "宿主模型任务名（默认 vlm，对应 model_config.toml 的 [model_task_config.vlm]）。"
+            "宿主未配置该任务时图片通道静默跳过、正文不受影响"
+        ),
+    )
+    max_images_per_file: int = Field(
+        default=8,
+        description="单个文件最多识别几张图：同一 logo 重复出现先去重，再按张数截断。0 = 不限制（不建议）",
+    )
+    max_image_mb: float = Field(
+        default=2.0,
+        description="单张图片大小上限（MB）：超过不送识别并记一条原因。一张 20MB 高清扫描图 token 成本极高",
+    )
+    max_media_total_mb: float = Field(
+        default=20.0,
+        description=(
+            "单个文件的媒体总量上限（MB）：8 张各 1.9MB 的图会把 base64 放大后一起压进上下文，"
+            "这里按字节累计截断。该预算**独立于**正文解析预算，互不挤占"
+        ),
+    )
+    daily_budget: int = Field(
+        default=30,
+        description=(
+            "每日图片识别张数上限（防刷屏烧钱，按张累计：一份 8 图文档吃 8 个名额）。"
+            "超限的部分跳过但正文照常入库，次日自动恢复；0 = 不限制"
+        ),
+    )
+    concurrency: int = Field(
+        default=2,
+        description="并发识别路数（默认 2，与 embed_concurrency 同口径）：瞬时 8 路 VLM 容易撞限流",
+    )
+    max_output_tokens: int = Field(
+        default=512,
+        description="单张图片描述的最大输出 token 数（默认 512，约 200 汉字，足够覆盖图表要点与截图文字）",
+    )
+    request_timeout: float = Field(
+        default=60.0,
+        description="单张图片识别超时（秒）。超时只影响这一张，其余照常；失败会退回当日预算名额",
+    )
+    inject_images_max_chars: int = Field(
+        default=2000,
+        description=(
+            "图片描述文本的字符上限（**入库即截断**，入库与注入共用同一份文本）："
+            "超过按条截断并注明「其余未展示」。该额度独立于 direct_inject_max_chars 的正文额度"
+        ),
+    )
+    min_pixels: int = Field(
+        default=64,
+        description="最小边长（像素）：小于 64×64 的多是图标/项目符号/装饰线，送模型纯浪费钱",
+    )
+    min_bytes: int = Field(
+        default=4096,
+        description="最小字节数：压缩后不足 4KB 的图基本无信息量，直接跳过",
+    )
+    max_aspect: float = Field(
+        default=10.0,
+        description="最大宽高比：超过 10:1 的多是分隔线/横幅，跳过。0 = 不限制",
+    )
+    # ── 送模型前压缩（D12-D21） ──
+    compress_enabled: bool = Field(
+        default=True,
+        description=(
+            "送模型前压缩：把长边压到上限、按逐步降质压到单张上限之内。关闭后退回"
+            "「原图直送、超限即拒」的老行为"
+        ),
+    )
+    compress_max_edge: int = Field(
+        default=2048,
+        description=(
+            "压缩长边上限（像素）：对齐 OpenAI 高清模式的 2048 框，压到 2048 与模型端"
+            "自己压结果一致，但省传输字节。0 = 不缩放，只按字节降质"
+        ),
+    )
+    compress_quality: int = Field(
+        default=85,
+        description="压缩起始质量（1-100）：默认 85，文字截图在 q85 下肉眼无损",
+    )
+    compress_quality_floor: int = Field(
+        default=70,
+        description="质量地板（1-100）：降到这条线仍超单张上限就放弃并给出准确原因，不再压成马赛克",
+    )
+    compress_max_retries: int = Field(
+        default=2,
+        description="压缩重试次数（0-3）：连同首轮共 3 档，每档同时降尺寸与质量。超过 3 档耗时翻倍而收益趋零",
+    )
+    compress_max_input_mb: float = Field(
+        default=20.0,
+        description=(
+            "压缩入口上限（MB）：超过不尝试压缩、直接拒（防解压炸弹：声明 20000×20000 "
+            "的 PNG 一解码就要 1.6GB 内存）"
+        ),
+    )
+    compress_max_pixels: int = Field(
+        default=40000000,
+        description=(
+            "压缩入口像素上限（≈8000×5000，覆盖手机原图）：超过不解码直接拒，"
+            "防畸形图头部声明超大尺寸"
+        ),
+    )
+    compress_format: Literal["webp", "jpeg", "auto"] = Field(
+        default="webp",
+        description=(
+            "压缩编码格式：webp（默认，文档截图比 JPEG 小 40-58% 且画质更好）/ "
+            "jpeg（兼容优先，中转端点不认 webp 时改这里）/ "
+            "auto（webp 不可用时自动降 jpeg）"
+        ),
+    )
+
+
 class FileReaderConfig(PluginConfigBase):
     """插件配置。"""
 
@@ -653,6 +805,7 @@ class FileReaderConfig(PluginConfigBase):
     snowluma: SnowlumaConfig = Field(default_factory=SnowlumaConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
     video: VideoConfig = Field(default_factory=VideoConfig)
+    image: ImageConfig = Field(default_factory=ImageConfig)
 
 
 class FileReaderPlugin(MaiBotPlugin):
@@ -759,6 +912,12 @@ class FileReaderPlugin(MaiBotPlugin):
         # 惰性滚动：每次取用时比对日期，跨天自动清零；只在内存不落盘
         # （重启清零可接受——预算是成本护栏不是配额账本，重启多花几毛钱无妨）。
         self._video_budget: dict[str, Any] = {"day": "", "used": 0}
+        # v1.10.0：图片日预算（按张累计 + 惰性滚动）。语义与视频预算一致，
+        # 但实现收在 fr_image.ImageBudget 里——「部分放行 + 失败退回」的分支多，
+        # 写进插件会与视频那套混在一起难以单测。
+        self._image_budget = fr_image.ImageBudget(fr_image.DEFAULT_DAILY_BUDGET)
+        # 最近一次图片通道的统计（供 /file_status 排查「图为什么没识别」）
+        self._last_image_stats: Optional[fr_image.DescribeStats] = None
 
         # 行为自检：确认 chunker / 解析器在进程内可用（runtime-gotchas 5.1 的对策）
         self._run_self_check()
@@ -880,6 +1039,71 @@ class FileReaderPlugin(MaiBotPlugin):
             )
         except (TypeError, ValueError):
             self.ctx.logger.warning("解析预算配置非法，保持上一组有效值")
+        # v1.10.0：分词器模式与 jieba 预热（热重载时同样走这里，切回 bigram 立即生效）
+        self._apply_tokenizer_config()
+        # v1.10.0：图片日预算上限（热重载立即生效；已用张数保留，不清零）
+        self._apply_image_config()
+
+    def _apply_image_config(self) -> None:
+        """同步图片通道的日预算上限（v1.10.0）。
+
+        只改 `limit`，**不动 `_used`**：热重载不该把今天已经花掉的张数抹掉，
+        否则改一次配置就能绕过预算。跨天清零已由 `ImageBudget._roll()` 负责。
+
+        为什么每次取用前也调一次（而不是只靠 on_load / on_config_update）：
+        预算是**成本护栏**，护栏的值必须始终等于配置里的值。宿主有多条配置生效
+        路径（首次加载、热重载、以及某些版本上直接回写 config 对象），
+        依赖「每条路径都记得调同步」迟早会漂移——漂移的表现是「预算设了 30
+        却花了 300」，而且不报错。对齐一次是几次属性赋值，成本可忽略。
+        """
+        try:
+            limit = max(0, int(self.config.image.daily_budget or 0))
+        except (TypeError, ValueError):
+            self.ctx.logger.warning(
+                "image.daily_budget=%r 不是合法整数，保持上一组有效值",
+                self.config.image.daily_budget,
+            )
+            return
+        self._image_budget.limit = limit
+
+    def _apply_tokenizer_config(self) -> None:
+        """同步分词模式，并在启用 jieba 时**后台预热**（v1.10.0）。
+
+        预热为什么必须后台：
+        - `jieba.initialize()` 同步阻塞约 1.7 秒（首次建缓存可达数秒）；
+        - 放在加载路径里会拖慢插件启动，甚至触发宿主加载超时；
+        - 放在 BLOCKING hook 里用户可感知。
+        所以这里只做三件事：设模式、起一个 to_thread 预热任务、记日志。
+        预热完成前 `tokenize()` 会自动走二元组兜底，检索不会因此失败。
+        """
+        mode = str(self.config.reader.tokenizer or "bigram").strip().lower()
+        if mode not in ("bigram", "jieba"):
+            self.ctx.logger.warning(
+                "reader.tokenizer=%r 不是合法值（bigram/jieba），已回落 bigram", mode
+            )
+            mode = "bigram"
+        lexical_index.set_tokenizer_mode(mode)
+        if mode != "jieba":
+            self.ctx.logger.info("BM25 分词器: bigram（零依赖，默认）")
+            return
+        self.ctx.logger.info("BM25 分词器: jieba（后台预热中，完成前用二元组兜底）")
+
+        async def _prewarm() -> None:
+            ok = await asyncio.to_thread(lexical_index.prewarm_async_friendly)
+            available, reason = lexical_index.jieba_state()
+            if available:
+                self.ctx.logger.info("jieba 预热完成，后续入库使用词级分词")
+            else:
+                self.ctx.logger.warning(
+                    "jieba 预热失败（%s）：检索继续使用二元组分词。"
+                    "如需 jieba，请确认运行环境的 python.exe 已安装 jieba",
+                    reason,
+                )
+
+        try:
+            self._spawn_bg(_prewarm())
+        except Exception as e:  # noqa: BLE001  # 预热失败不该影响插件加载
+            self.ctx.logger.warning("jieba 预热任务启动失败: %s", e)
 
     # ─── 行为自检 ────────────────────────────────────────────────
     def _run_self_check(self) -> None:
@@ -929,6 +1153,77 @@ class FileReaderPlugin(MaiBotPlugin):
         if bool(self.config.video.enabled) and not str(self.config.video.api_key or "").strip():
             self.ctx.logger.warning(
                 "[自检] 视频理解已启用但未配置 video.api_key——视频文件将收到配置指引而非解析结果"
+            )
+
+        # v1.10.0：图片通道自检——零依赖尺寸解析与格式嗅探在进程内可用。
+        # 这一条比音视频自检更要紧：图片通道依赖**宿主**的 vlm 任务，
+        # 插件侧无法确知它是否配置，只能靠「任务缺失时静默跳过」兜底，
+        # 所以至少要把「自己那半边」验通。
+        try:
+            assert fr_image.sniff_image_format(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16) == "png"
+            assert fr_image.sniff_image_format(b"\xff\xd8\xff\xe0" + b"\x00" * 12) == "jpeg"
+            assert fr_image.sniff_image_format(b"not an image at all") == ""
+            assert fr_image.image_size(_SELF_CHECK_PNG) == (1, 1)
+            self.ctx.logger.info("[自检] 图片通道: PASS")
+        except Exception as e:  # noqa: BLE001
+            self.ctx.logger.error("[自检] 图片通道: FAIL (%s)", e)
+        if bool(self.config.image.enabled):
+            _pdf_ok, _ = pdf_engine_available()
+            self.ctx.logger.info(
+                "[自检] 内嵌图片: 启用（task_name=%s，≤%d 张/文件，%sMB/张，今日预算=%s）"
+                "｜扫描件 PDF 整页识别: %s",
+                self.config.image.task_name,
+                int(self.config.image.max_images_per_file or 0),
+                self.config.image.max_image_mb,
+                int(self.config.image.daily_budget or 0) or "不限",
+                "可用" if (pdf_page_render_available() and _pdf_ok) else "不可用（需 pypdfium2 + Pillow）",
+            )
+
+        # v1.10.0：压缩自检——三条断言各对应一个真实故障，不是凑数：
+        #   ① 不放大被删 → 小图被硬拉到 2048，字节膨胀且画质变糊；
+        #   ② 改了格式没同步 fmt → data URL 前缀与实际字节错配，宿主
+        #      `_parse_data_url_image` 强校验直接 ValueError；
+        #   ③ 编码带了时间戳 → 同图两次压缩字节不同 ⇒ sha256 去重全废
+        #      （一份 docx 里同一个 logo 会被识别 20 次）。
+        # 样例必须现造：`_SELF_CHECK_PNG`（1×1、70 字节）实测 `im.load()` 抛
+        # `OSError: broken data stream`，根本解不了码，压不了。
+        if bool(self.config.image.compress_enabled) and fr_image_compress.pil_available():
+            try:
+                sample = fr_image_compress._self_check_sample(320, 200)
+                outs = []
+                for _ in range(2):
+                    outs.append(
+                        fr_image_compress.compress_one(
+                            fr_image.ExtractedImage(data=sample, fmt="png"),
+                            # 故意把长边压到 200 < 320：走完整解码+缩放+编码路径，
+                            # 不让快速通道把这次自检变成空跑
+                            target_bytes=8 * 1024 * 1024,
+                            max_edge=200,
+                        )
+                    )
+                first, second = outs
+                assert first.changed, "压缩未生效（快速通道误命中）"
+                size = fr_image.image_size(first.data)
+                assert size and max(size) <= 200, f"压缩后长边 {size} 超过设定的 200（不放大/缩放失效）"
+                assert fr_image.sniff_image_format(first.data[:12]) == first.fmt, (
+                    f"声明格式 {first.fmt} 与实际字节 {fr_image.sniff_image_format(first.data[:12])} 不一致"
+                )
+                assert first.data == second.data, "两次压缩字节不同（编码带时间戳，去重会失效）"
+                self.ctx.logger.info(
+                    "[自检] 图片压缩: PASS（%d→%d 字节，%s q%d，webp 支持=%s）",
+                    first.before_bytes,
+                    first.after_bytes,
+                    first.fmt,
+                    first.quality,
+                    "是" if fr_image_compress.webp_available() else "否",
+                )
+            except Exception as e:  # noqa: BLE001
+                self.ctx.logger.error("[自检] 图片压缩: FAIL (%s)", e)
+        elif bool(self.config.image.compress_enabled):
+            self.ctx.logger.warning(
+                "[自检] 图片压缩已启用但 Pillow 不可用（%s）——图片将原图直送，"
+                "超大图会被「单张大小上限」拒绝。请确认依赖已安装（pip install Pillow）",
+                fr_image_compress.pil_error() or "未知原因",
             )
 
         # v1.2.0：下载安全策略自检——把风险配置在启动时喊出来，而不是等出事
@@ -2064,6 +2359,8 @@ class FileReaderPlugin(MaiBotPlugin):
                     timing=timing,
                     is_audio=text.startswith("【音频理解】"),
                     is_video=text.startswith("【视频理解】"),
+                    # v1.10.0：`file` 段直送的图片整份都是 VLM 描述，正文为空
+                    is_image=text.startswith("【图片理解】"),
                     budget_bytes=budget_bytes,
                     other_bytes=other_bytes,
                     lexical_token_budget=lexical_budget,
@@ -2089,6 +2386,7 @@ class FileReaderPlugin(MaiBotPlugin):
                         e.is_audio,
                         digest,
                         is_video=getattr(e, "is_video", False),
+                        is_image=getattr(e, "is_image", False),
                     )
                 except RuntimeError as budget_err:
                     self.ctx.logger.error("文件 %s 重试包落盘失败: %s", name, budget_err)
@@ -2245,18 +2543,24 @@ class FileReaderPlugin(MaiBotPlugin):
         return True
 
     async def _parse_to_text(self, tmp_path: str, name: str, parse_notes: list[str]) -> str:
-        """解析分派（v1.5.0 音频 / v1.8.0 视频）：媒体 → 异步理解；其余 → 同步解析器。
+        """解析分派（v1.5.0 音频 / v1.8.0 视频 / v1.10.0 图片）：媒体 → 异步理解；其余 → 同步解析器。
 
         分派顺序**先视频后音频**：fr_audio.sniff_audio_format 把 mp42/isom 的
         ftyp 品牌识别为 m4a，若先判音频，改名的 .mp4 视频会被误喂给 Omni。
         视频判定用 fr_video.is_video_file（扩展名）+ 无扩展名时内容嗅探兜底。
         关闭 enabled / 超限 / 超日预算时给准确原因（VideoUnsupportedError 继承
         ValueError，走既有 value_error 失败通知链路，模型能向用户转述）。
+
+        v1.10.0 两条图片路径（D4=C 裁决）：
+        - **`file` 段直送的图片文件**：整份就是一个图片，走 VLM 出描述；
+        - **内嵌图片**：docx/pptx/xlsx 的 media、扫描件 PDF 整页、zip 内图片，
+          解析期间经 `collect_media` 旁路收集，解析返回后统一送 VLM，描述拼到正文之后。
         """
         ext = get_extension(name)
         is_video = ext in fr_video.VIDEO_EXTENSIONS
         is_audio = ext in fr_audio.AUDIO_EXTENSIONS
-        if not is_video and not is_audio and not ext:
+        is_image = ext in fr_image.IMAGE_EXTENSIONS
+        if not is_video and not is_audio and not is_image and not ext:
             # 无扩展名（适配器降级占位名且 napcat 回填失败）：嗅探文件头兜底。
             # 先视频后音频（mp4 家族 ftyp 与 m4a 共享头部，见 fr_video.sniff_video_format）。
             # v1.9.2：_sniff_video_head 对 mp4/mov 容器会再读 moov 轨道复核，
@@ -2271,6 +2575,14 @@ class FileReaderPlugin(MaiBotPlugin):
                 is_audio = bool(sniffed)
                 if is_audio:
                     name = f"{name}.{sniffed}"
+                else:
+                    # v1.10.0：图片排在音视频之后嗅探。顺序理由——音视频有独立的
+                    # 理解模型与预算闸门，一旦误判成图片会绕过那些成本护栏；
+                    # 反过来把图片误判成音视频只是读不出内容，代价小得多。
+                    sniffed_img = await asyncio.to_thread(self._sniff_image_head, tmp_path)
+                    if sniffed_img:
+                        is_image = True
+                        name = f"{name}.{sniffed_img}"
         if is_video:
             if not bool(self.config.video.enabled):
                 raise fr_video.VideoUnsupportedError(
@@ -2317,10 +2629,244 @@ class FileReaderPlugin(MaiBotPlugin):
                 request_timeout=float(acfg.request_timeout or 300.0),
                 log=self.ctx.logger.info,
             )
+        if is_image:
+            # v1.10.0（D4=C）：`file` 段直送的图片文件。整份就是一个图，
+            # 走同一条 VLM 通道，产出带【图片理解】头部的文本。
+            return await self._read_image_file(tmp_path, name)
         # v1.4.0：用 collect_parse_notes 收集解析器侧的提示（PDF 截断页数等）。
         # ContextVar 会被 asyncio.to_thread 复制进工作线程，并发文件互不串台。
-        with collect_parse_notes(parse_notes):
-            return await asyncio.to_thread(read_any_file_to_text, tmp_path, name)
+        # v1.10.0：`collect_media` 与 collect_parse_notes 同构——解析期间把内嵌图片
+        # 收进旁路容器（ContextVar 同样随 to_thread 复制，并发文件互不串台）。
+        box = MediaCollector(
+            limit_bytes=max(0.0, float(self.config.image.max_media_total_mb or 0)) * 1024 * 1024
+        )
+        with collect_parse_notes(parse_notes), collect_media(box):
+            text = await asyncio.to_thread(read_any_file_to_text, tmp_path, name)
+        for origin, why in box.skipped:
+            parse_notes.append(f"图片 {origin} 未抽取：{why}")
+        if not box.images:
+            return text
+        return await self._append_image_descriptions(text, name, box.images, parse_notes)
+
+    async def _read_image_file(self, tmp_path: str, name: str) -> str:
+        """整份图片文件的识别（v1.10.0，D4=C）。
+
+        与内嵌图片共用 `fr_image` 的闸门与预算，只是候选只有一张。
+        关闭开关时给准确原因（ValueError 沿既有失败通知链路，模型能转述），
+        不静默失败——用户明确发了一个文件，必须有交代。
+        """
+        icfg = self.config.image
+        if not bool(icfg.enabled):
+            raise ValueError(
+                f"图片文件「{name}」的理解功能已关闭（image.enabled=false），"
+                "如需读取请联系管理员开启"
+            )
+        # 先按**真实大小**预检再决定读多少：直接 read(max_image_mb + 1) 会让
+        # filter_reason 看到一个被截断的小 size_bytes，闸门形同失效。
+        try:
+            total_bytes = os.path.getsize(tmp_path)
+        except OSError as e:
+            raise ValueError(f"图片文件「{name}」读取失败：{e}") from e
+        # v1.10.0 压缩（D12）：预检门槛从「单张上限 max_image_mb」改成「压缩入口
+        # 上限 compress_max_input_mb」——max_image_mb 现在是**压缩目标**而不是硬拒线，
+        # 图先压再判，否则 2.5MB 的正常截图永远救不回来。压缩关闭时退回老语义。
+        gate_mb = (
+            float(icfg.compress_max_input_mb or 0)
+            if bool(icfg.compress_enabled)
+            else float(icfg.max_image_mb or 0)
+        )
+        gate_label = (
+            "压缩入口上限（image.compress_max_input_mb）"
+            if bool(icfg.compress_enabled)
+            else "单张上限（image.max_image_mb）"
+        )
+        gate_bytes = max(0.0, gate_mb) * 1024 * 1024
+        if gate_bytes and total_bytes > gate_bytes:
+            raise ValueError(
+                f"图片文件「{name}」大小 {total_bytes / 1048576:.1f}MB 超过{gate_label} "
+                f"{gate_bytes / 1048576:.1f}MB，已跳过识别；请压缩后重发"
+            )
+        with open(tmp_path, "rb") as f:
+            data = f.read()
+        fmt = fr_image.sniff_image_format(data[:12])
+        if not fmt:
+            # 扩展名说是图片但内容不是：多半是改名文件（txt.exe 之类）。
+            raise ValueError(
+                f"文件「{name}」的扩展名是图片，但内容不是可识别的图片格式"
+                "（可能只是改了后缀名），无法识别"
+            )
+        self._apply_image_config()  # 预算上限始终跟随配置（见方法注释）
+        stats = self._last_image_stats = fr_image.DescribeStats()
+        # 压缩必须在闸门之前（D15）：超限图先压到目标以下，再过 prepare_candidates。
+        # 入口闸门上面已经过了一遍，这里传 max_input_bytes=0 不再重复判。
+        batch = await self._compress_images(
+            [fr_image.ExtractedImage(data=data, fmt=fmt, origin="文件本身", index=0)],
+            stats,
+            apply_entry_gate=False,
+        )
+        img = batch.images[0]
+        if img.compress_note:
+            # 压缩阶段已判定救不回来（解码失败 / 压到地板仍超限）：给准确原因，
+            # 不要落到下方泛化的「未通过闸门」上。
+            self._log_image_stats(name, stats)
+            raise ValueError(f"图片文件「{name}」未通过闸门（{img.compress_note}），已跳过识别")
+        kept = fr_image.prepare_candidates(
+            [img],
+            max_images=1,
+            max_media_bytes=max(0.0, float(icfg.max_media_total_mb or 0)) * 1024 * 1024,
+            max_image_bytes=max(0.0, float(icfg.max_image_mb or 0)) * 1024 * 1024,
+            min_pixels=int(icfg.min_pixels or 0),
+            min_bytes=int(icfg.min_bytes or 0),
+            max_aspect=float(icfg.max_aspect or 0),
+            stats=stats,
+        )
+        if not kept:
+            raise ValueError(
+                f"图片文件「{name}」未通过闸门（{stats.notes[-1] if stats.notes else '尺寸/大小不达标'}），已跳过识别"
+            )
+        results = await fr_image.describe_images(
+            kept,
+            generate=self._image_generate,
+            task_name=str(icfg.task_name or "vlm"),
+            max_tokens=int(icfg.max_output_tokens or fr_image.DEFAULT_MAX_OUTPUT_TOKENS),
+            concurrency=1,
+            timeout=float(icfg.request_timeout or fr_image.DEFAULT_TIMEOUT),
+            budget=self._image_budget,
+            stats=stats,
+            log=self.ctx.logger.info,
+        )
+        body = fr_image.format_descriptions(
+            results, total=1, max_chars=int(icfg.inject_images_max_chars or 0)
+        )
+        self._log_image_stats(name, stats)
+        if not body:
+            reason = next((r.reason for r in results if r.reason), "未返回内容")
+            raise ValueError(f"图片文件「{name}」识别失败：{reason}")
+        return f"【图片理解】{name}\n{body}"
+
+    async def _compress_images(
+        self,
+        images: list,
+        stats: "fr_image.DescribeStats",
+        *,
+        apply_entry_gate: bool = True,
+    ) -> Any:
+        """把一批图压到可送 VLM 的形态，并把压缩统计并入 `stats`（v1.10.0）。
+
+        **必须在 `prepare_candidates` 之前调用**（D15）：`max_image_mb` 已从
+        「硬拒」变成「压缩目标」，若先过闸门，超限图会被直接 `continue` 掉，
+        压缩永远跑不到。
+
+        `apply_entry_gate`：整份图片文件（`_read_image_file`）已在磁盘预检里按
+        `compress_max_input_mb` 判过一次，传 False 免得同一张图被判两遍；
+        内嵌图片不需要入口闸（它们早已受 `MediaCollector.limit_bytes` 约束）。
+        """
+        icfg = self.config.image
+        if not bool(icfg.compress_enabled):
+            # 关掉压缩 = 退回「原图直送、超限即拒」的老行为，原样返回。
+            return fr_image_compress.CompressBatch(images=list(images))
+
+        entry_mb = float(icfg.compress_max_input_mb or 0) if apply_entry_gate else 0.0
+        batch = await fr_image_compress.compress_for_vlm(
+            list(images),
+            target_bytes=max(0.0, float(icfg.max_image_mb or 0)) * 1024 * 1024,
+            max_edge=max(0, int(icfg.compress_max_edge or 0)),
+            quality=int(icfg.compress_quality or fr_image_compress.DEFAULT_QUALITY),
+            quality_floor=int(
+                icfg.compress_quality_floor or fr_image_compress.DEFAULT_QUALITY_FLOOR
+            ),
+            max_retries=int(icfg.compress_max_retries or 0),
+            max_input_bytes=max(0.0, entry_mb) * 1024 * 1024,
+            max_pixels=max(0, int(icfg.compress_max_pixels or 0)),
+            fmt_pref=str(icfg.compress_format or "webp"),
+        )
+        stats.compressed += batch.compressed
+        stats.saved_bytes += batch.saved_bytes
+        for note in batch.notes:
+            stats.notes.append(note)
+        return batch
+
+    async def _append_image_descriptions(
+        self, text: str, name: str, images: list, parse_notes: list[str]
+    ) -> str:
+        """把内嵌图片的描述拼到正文之后（v1.10.0，D3=A 首期「文末附件」降级）。
+
+        为什么接受「文末附件」而不是插回原段落：位置对齐要解析
+        `word/_rels/document.xml.rels` + `document.xml` 里 `<a:blip>` 的出现顺序，
+        会动到 docx 解析主流程。图片描述本身是自包含的（VLM 输出已含「柱状图/
+        截图」这类类型标识），用户问「那张销售图说什么」时靠 BM25/向量自然命中。
+
+        全部图片都失败时**不改正文**：正文照常入库，只在 parse_notes 里留原因。
+        这是 D5 定案的底线——图片是增强项，不该让一份能读的文档因为图读不了而失败。
+        """
+        icfg = self.config.image
+        if not bool(icfg.enabled):
+            parse_notes.append(f"文件内 {len(images)} 张图片未识别（image.enabled=false）")
+            return text
+        self._apply_image_config()  # 预算上限始终跟随配置（见方法注释）
+        stats = self._last_image_stats = fr_image.DescribeStats()
+        # 压缩在闸门之前（D15）。内嵌图不需入口闸：抽取时已受 MediaCollector
+        # 的 limit_bytes 约束，再判一遍 compress_max_input_mb 属重复。
+        batch = await self._compress_images(images, stats, apply_entry_gate=False)
+        # 闸门与统计用**压缩后**的图：`max_image_mb` 是压缩目标，不是原图硬拒线。
+        kept = fr_image.prepare_candidates(
+            batch.images,
+            max_images=max(0, int(icfg.max_images_per_file or 0)),
+            max_media_bytes=max(0.0, float(icfg.max_media_total_mb or 0)) * 1024 * 1024,
+            max_image_bytes=max(0.0, float(icfg.max_image_mb or 0)) * 1024 * 1024,
+            min_pixels=int(icfg.min_pixels or 0),
+            min_bytes=int(icfg.min_bytes or 0),
+            max_aspect=float(icfg.max_aspect or 0),
+            stats=stats,
+        )
+        if not kept:
+            self._log_image_stats(name, stats)
+            return text
+        results = await fr_image.describe_images(
+            kept,
+            generate=self._image_generate,
+            task_name=str(icfg.task_name or "vlm"),
+            max_tokens=int(icfg.max_output_tokens or fr_image.DEFAULT_MAX_OUTPUT_TOKENS),
+            concurrency=max(1, int(icfg.concurrency or 1)),
+            timeout=float(icfg.request_timeout or fr_image.DEFAULT_TIMEOUT),
+            budget=self._image_budget,
+            stats=stats,
+            log=self.ctx.logger.info,
+        )
+        self._log_image_stats(name, stats)
+        # total 用**原始张数**：编号「图片 3/8」指原文件里的位置，不随压缩/过滤变动。
+        body = fr_image.format_descriptions(
+            results, total=len(images), max_chars=int(icfg.inject_images_max_chars or 0)
+        )
+        if not body:
+            reason = next((r.reason for r in results if r.reason), "未返回内容")
+            parse_notes.append(f"内嵌 {len(kept)} 张图片均未识别出内容（{reason}）")
+            return text
+        ok = sum(1 for r in results if r.text)
+        parse_notes.append(f"已识别文件内 {ok} 张图片（描述附在正文之后）")
+        header = f"\n\n───── 文件内图片（共 {len(images)} 张，识别 {ok} 张）─────\n"
+        if not text.strip():
+            # 扫描件 PDF：正文为空，内容全部来自图片描述。此时不要打「附在正文之后」的
+            # 分隔头，直接把描述当正文，否则入库文本以一个悬空分隔线开头。
+            return body
+        return f"{text}{header}{body}"
+
+    async def _image_generate(self, **kwargs: Any) -> Any:
+        """图片通道的 generate 回调（v1.10.0）。
+
+        单独抽一层的原因：`fr_image` 刻意不依赖 maibot_sdk（架构约束：不出现
+        `self.ctx`），只接一个 `generate` 可调用对象，这样模块能脱机单测。
+        这里也是**唯一**能兜住「宿主未配置 vlm 任务」的地方——宿主抛什么异常都
+        原样上抛，由 `fr_image._describe_one` 转成安静失败。
+        """
+        return await self.ctx.llm.generate(**kwargs)
+
+    def _log_image_stats(self, name: str, stats: "fr_image.DescribeStats") -> None:
+        """图片通道一次性汇总日志（不逐张刷：8 张图会刷 16 行）。"""
+        if stats.candidates or stats.described or stats.failed:
+            self.ctx.logger.info("图片通道 %s：%s", name, stats.summary())
+        for note in stats.notes[:6]:
+            self.ctx.logger.info("图片提示 %s：%s", name, note)
 
     @staticmethod
     def _sniff_audio_head(tmp_path: str) -> str:
@@ -2356,6 +2902,21 @@ class FileReaderPlugin(MaiBotPlugin):
         if fmt in ("mp4", "mov") and fr_video.probe_media_kind(tmp_path) == "audio":
             return ""  # 纯音频 MP4：让位给 fr_audio（mp42/isom → m4a）
         return fmt
+
+    @staticmethod
+    def _sniff_image_head(tmp_path: str) -> str:
+        """读文件头 12 字节做图片嗅探（v1.10.0，同步，调用处包 to_thread）。
+
+        与 `file_parser.detect_format` 用同一组魔数：真机 11-26 00:36 的形态是
+        适配器把 png 的文件名退化成占位名「附件」，没有扩展名就只能靠内容。
+        12 字节是 WebP 的下限（RIFF + 长度 + WEBP）。
+        """
+        try:
+            with open(tmp_path, "rb") as f:
+                head = f.read(12)
+        except OSError:
+            return ""
+        return fr_image.sniff_image_format(head)
 
     def _napcat_ssl_context(self) -> ssl.SSLContext:
         """NapCat urllib SSL 上下文缓存（v1.1.0）：create_default_context 是 ms 级 CPU 调用，
@@ -3599,9 +4160,13 @@ class FileReaderPlugin(MaiBotPlugin):
                 # 音频必须明说「已经被听过、文本就是听的结果」，模型才敢据此作答。
                 audio_entries = [e for e in vs.files.values() if getattr(e, "is_audio", False)]
                 video_entries = [e for e in vs.files.values() if getattr(e, "is_video", False)]
+                # v1.10.0：图片单列（`file` 段直送的图片文件整份都是 VLM 描述）
+                image_entries = [e for e in vs.files.values() if getattr(e, "is_image", False)]
                 doc_entries = [
                     e for e in vs.files.values()
-                    if not getattr(e, "is_audio", False) and not getattr(e, "is_video", False)
+                    if not getattr(e, "is_audio", False)
+                    and not getattr(e, "is_video", False)
+                    and not getattr(e, "is_image", False)
                 ]
                 if doc_entries:
                     names = [str(e.file_name) for e in doc_entries]
@@ -3637,6 +4202,21 @@ class FileReaderPlugin(MaiBotPlugin):
                         f"本会话的视频文件：{listed} 已由视频理解模型完整看过（画面+音轨），"
                         f"并转成理解文本入库（合计约 {total} 字，画面描述与语音转写）。{supply}。"
                         "你可以据此谈论视频内容，不要声称自己看不了视频；"
+                        "规划阶段不需要再调用文件读取工具，需要精确定位某段时用 search_file。"
+                    )
+                # v1.10.0：图片与音视频同理——明说「已看过并描述成文本」，
+                # 否则 planner 会按「图片不可能有文本」自我否定（v1.5.1 教训第三次翻版）。
+                if image_entries:
+                    names = [str(e.file_name) for e in image_entries]
+                    total = sum(int(e.total_chars()) for e in image_entries)
+                    listed = "、".join(f"《{n}》" for n in names[:3])
+                    if len(names) > 3:
+                        listed += f" 等 {len(names)} 个"
+                    parts.append(
+                        f"本会话的图片文件：{listed} 已由视觉模型看过并写成描述文本入库"
+                        f"（合计约 {total} 字）。{supply}。"
+                        "你可以据此谈论画面内容（物体、文字、布局、图表数据），"
+                        "不要声称自己看不了图片；"
                         "规划阶段不需要再调用文件读取工具，需要精确定位某段时用 search_file。"
                     )
             if parsing:
@@ -3980,6 +4560,39 @@ class FileReaderPlugin(MaiBotPlugin):
             f"- 视频理解: {'启用' if vcfg.enabled else '停用'} (model={vcfg.model}, "
             f"≤{vcfg.max_file_mb}MB/≤{vcfg.max_duration_seconds}s, Key={key_state}, 今日预算={budget_text})"
         )
+        # v1.10.0：图片通道状态 + 今日预算用量 + 最近一次统计。
+        # 「图为什么没识别」的三个分叉都在这一行里：开关、vlm 任务名、预算/闸门。
+        icfg = self.config.image
+        self._apply_image_config()  # 状态行必须报**当前配置**的上限，不是上次同步时的
+        img_budget = f"{self._image_budget.used_today}/{self._image_budget.limit}" if self._image_budget.limit else "不限"
+        img_pdf_ok = pdf_page_render_available()
+        # 压缩口径必须写清：`max_image_mb` 现在是**压缩后**的上限，不再是原图硬拒线。
+        # 排查「这张 4MB 的图为什么能识别」时，第一个坑就是以为它被拒过。
+        if bool(icfg.compress_enabled):
+            if fr_image_compress.pil_available():
+                _webp = "webp" if fr_image_compress.webp_available() else "webp不可用→jpeg"
+                compress_text = (
+                    f"压缩≤{int(icfg.compress_max_edge or 0)}px/"
+                    f"{icfg.compress_format}-q{int(icfg.compress_quality or 0)}"
+                    f"~{int(icfg.compress_quality_floor or 0)}（{_webp}）"
+                )
+            else:
+                compress_text = "压缩=不可用（Pillow 缺失，原图直送）"
+        else:
+            compress_text = "压缩=停用（原图直送、超限即拒）"
+        lines.append(
+            f"- 图片理解: {'启用' if icfg.enabled else '停用'} (task_name={icfg.task_name}, "
+            f"≤{int(icfg.max_images_per_file or 0)} 张/文件, "
+            f"压缩后≤{icfg.max_image_mb}MB/张, "
+            f"并发{int(icfg.concurrency or 1)}, 今日预算={img_budget})"
+            f"｜{compress_text}"
+            f"｜扫描件 PDF 整页识别: {'可用' if img_pdf_ok else '不可用（需 pypdfium2 + Pillow）'}"
+        )
+        last_img = self._last_image_stats
+        if last_img is not None and (last_img.candidates or last_img.failed):
+            lines.append(f"  └ 最近一次: {last_img.summary()}")
+            for note in last_img.notes[:3]:
+                lines.append(f"    · {note}")
         if self._embed_retry_queue:
             names = "、".join(f"{item['name']}(第{item['attempts']}次)" for item in self._embed_retry_queue[:5])
             lines.append(f"- ⏳ 待重试入库: {len(self._embed_retry_queue)} 个 — {names}")
@@ -4004,6 +4617,16 @@ class FileReaderPlugin(MaiBotPlugin):
         lines.append(
             f"- 检索模式: {'向量 + 词法(BM25)' if self._hybrid_enabled() else '纯向量'}{override_note}"
         )
+        # v1.10.0：分词器状态——「切了 jieba 却没生效」是排查检索变差的第一个分叉点
+        _tok_mode = lexical_index.get_tokenizer_mode()
+        _tok_ok, _tok_reason = lexical_index.jieba_state()
+        if _tok_mode == "jieba":
+            lines.append(
+                f"- BM25 分词器: jieba"
+                f"{'（已预热）' if _tok_ok else f'（未生效：{_tok_reason}，当前用二元组兜底）'}"
+            )
+        else:
+            lines.append("- BM25 分词器: bigram（零依赖默认）")
         total_tokens = 0
         total_postings = 0
         disabled_reason = ""
@@ -4102,11 +4725,21 @@ class FileReaderPlugin(MaiBotPlugin):
 
         真机 18:51 日志教训：Planner 调 search_file 时首次传 session_id=''、
         之后干脆不传——文件 18:51:30 已入库，工具却三次误报「没有文件」。
-        不能指望 LLM 每次都传对 session_id。规则（v1.2.1 收紧，v1.3.3 接住宿主注入）：
+        不能指望 LLM 每次都传对 session_id。规则（v1.2.1 收紧，v1.3.3 接住宿主注入，
+        v1.10.0 按「归属是否已知」二分）：
         1) 显式 session_id（或宿主注入的 stream_id/chat_id）且该会话有文件 → 直接用；
-        2) 否则**仅在全局只有一个会话存有文件时**回退到该会话（单会话场景必命中，
-           v1.0.15 的真机问题不回退）；
-        3) 多个会话都有文件、而本次调用未指明或指错了 session_id → **拒绝兜底**。
+        2) **归属已知（session_id 有值）但该会话无文件 → 绝不回退**，直接返回 None。
+           调用方明确告诉我们要查哪个会话，此时回退到别的会话等于跨会话取内容；
+        3) 归属未知（session_id 为空）且全局只有一个会话存有文件 → 回退到该会话
+           （单会话场景必命中，v1.0.15 的真机问题不回退）；
+        4) 归属未知且多个会话都有文件 → **拒绝兜底**。
+
+        v1.10.0 修复（真机 11-26 21:38 日志）：旧版规则里「唯一会话就回退」对**已指明
+        session_id** 也生效，于是私聊 79588bdc… 发文件解析失败（本会话无文件）时，
+        工具被回退到唯一存有文件的 80c6c2eb…，把上一轮另一个会话的 mp3 转写文本
+        当作本次文件内容返回——模型据此答「能看到，刚点开听了…音乐盒配钢琴」。
+        那次错误的根因是「解析失败没有入库」，但回退把「查不到」放大成「查到别人的」，
+        从功能不可用恶化成语义错答。归属已知时不该猜。
 
         v1.3.3：入参可能来自 `search_file` 接住的 `kwargs["stream_id"]`——那是 Host
         `_build_tool_context_payload` 按当前执行上下文注入的权威值（= context.stream_id
@@ -4131,7 +4764,18 @@ class FileReaderPlugin(MaiBotPlugin):
             for (sid, _cid), candidate in self._store._sessions.items():
                 if sid == session_id and candidate.files:
                     return candidate, session_id
-        # 兜底候选：按 sid 聚合「存有文件」的会话
+            # v1.10.0：归属已知但该会话无文件 —— 不回退（真机 11-26 21:38：本会话
+            # 解析失败 ⇒ 无文件，旧版回退到另一会话把它的 mp3 转写当成本次答案）。
+            # 这里只在确实存在其他会话存有文件时留一条 explain 级日志，便于审计
+            # 「为什么工具报了查不到」，但绝不把内容交出去。
+            if self._has_any_file_session():
+                self.ctx.logger.warning(
+                    "search_file 拒绝跨会话回退：本次调用指明 session_id=%s（归属已知）但该会话"
+                    "没有已入库文件，其他会话内容按会话隔离原则不返回",
+                    session_id,
+                )
+            return None, ""
+        # 以下只处理「归属未知」（session_id 为空）：兜底候选按 sid 聚合「存有文件」的会话
         sessions_with_files: dict[str, list[Any]] = {}
         for (sid, _cid), candidate in self._store._sessions.items():
             if candidate.files:
@@ -4142,23 +4786,16 @@ class FileReaderPlugin(MaiBotPlugin):
             # 隐私护栏：没有可靠依据判断调用方在哪个会话，回退「最近入库」
             # 等于把别的会话的文件喂给当前调用方——拒绝并留痕（审计可查）。
             self.ctx.logger.warning(
-                "search_file 会话兜底被拒：%d 个会话存有已入库文件且本次调用未指明有效 "
-                "session_id，按会话隔离原则不做跨会话回退",
+                "search_file 会话兜底被拒：%d 个会话存有已入库文件且本次调用未指明 "
+                "session_id（归属未知），按会话隔离原则不做跨会话回退",
                 len(sessions_with_files),
             )
             return None, ""
         the_sid, stores = next(iter(sessions_with_files.items()))
         best = max(stores, key=lambda s: max(e.upload_time for e in s.files.values()))
-        if session_id and session_id != the_sid:
-            self.ctx.logger.info(
-                "search_file 传入 session_id=%s 无文件，回退到唯一存有文件的会话 %s",
-                session_id,
-                the_sid,
-            )
-        else:
-            self.ctx.logger.info(
-                "search_file 未收到（有效）session_id，回退到唯一存有文件的会话 %s", the_sid
-            )
+        self.ctx.logger.info(
+            "search_file 未收到 session_id（归属未知），回退到唯一存有文件的会话 %s", the_sid
+        )
         return best, the_sid
 
     @Tool(
@@ -4353,6 +4990,7 @@ class FileReaderPlugin(MaiBotPlugin):
         digest: str,
         *,
         is_video: bool = False,
+        is_image: bool = False,
     ) -> tuple[str, int]:
         """把已分块文本写为磁盘重试包；在工作线程中调用。"""
         payload = {
@@ -4362,6 +5000,7 @@ class FileReaderPlugin(MaiBotPlugin):
             "source_chars": int(source_chars or 0),
             "is_audio": bool(is_audio),
             "is_video": bool(is_video),
+            "is_image": bool(is_image),
             "sha256": digest,
         }
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -4489,6 +5128,7 @@ class FileReaderPlugin(MaiBotPlugin):
                             source_chars = int(bundle.get("source_chars") or 0)
                             is_audio = bool(bundle.get("is_audio"))
                             is_video = bool(bundle.get("is_video"))
+                            is_image = bool(bundle.get("is_image"))
                             await self._active_sem.acquire()
                             try:
                                 store_key = (item["session_id"], item["conversation_id"])
@@ -4524,6 +5164,7 @@ class FileReaderPlugin(MaiBotPlugin):
                                     source_chars=source_chars,
                                     is_audio=is_audio,
                                     is_video=is_video,
+                                    is_image=is_image,
                                     budget_bytes=budget_bytes,
                                     other_bytes=other_bytes,
                                     lexical_token_budget=lex_budget,

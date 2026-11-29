@@ -591,10 +591,14 @@ async def _test_plugin_hooks() -> None:
         m for m in runner.host.sent_messages[sent1:]
         if m.get("capability") == "send.text" and str(m.get("stream_id")) == "silent-err"
     ]
-    # v1.10.0：图片的拒绝原因已从笼统「不支持的文件类型」改成图片专用提示
-    assert err_replies2 and "图片文件" in str(err_replies2[0].get("text", "")), (
-        f"silent_errors=false 应回复图片专用拒绝原因: {[str(m.get('text',''))[:60] for m in err_replies2]}"
-    )
+    # v1.10.0：图片的拒绝原因已从笼统「不支持的文件类型」改成图片专用提示。
+    # v1.10.0（D4=C）：`.png` 现在会走图片通道；本夹具的下载内容是纯文本字节，
+    # 属于「改名伪装」（把 txt 改名成 .png），所以文案变成「扩展名是图片但内容不是」。
+    # 这条断言仍然锁住同一件事：**不落回笼统的「不支持的文件类型」**。
+    assert err_replies2, f"silent_errors=false 应回复失败原因: {[str(m.get('text',''))[:60] for m in err_replies2]}"
+    _err_text = str(err_replies2[0].get("text", ""))
+    assert "不支持的文件类型" not in _err_text, f"不应落回笼统原因: {_err_text}"
+    assert "图片" in _err_text, f"应明确说是图片问题（扩展名/内容不符）: {_err_text}"
     plugin.config.reader.silent_errors = True  # 恢复默认
     print("[PASS] silent_errors 静默（默认不支持的类型不回执，开关关闭恢复 ⚠️ 提示）")
     plugin._store._sessions.pop(("silent-err", "silent-err"), None)
@@ -1065,9 +1069,20 @@ async def _test_plugin_hooks() -> None:
     res_noid = await plugin.search_file(query="苹果")
     assert "全文" in res_noid.get("content", ""), f"空 session_id 应兜底命中: {res_noid}"
     assert "inject-session" in res_noid["content"], f"返回应携带实际会话 ID: {res_noid['content'][:120]}"
-    # 传了错误 session_id（该会话无文件）→ 回退到最近入库会话
+    # 传了错误 session_id（该会话无文件）→ **不回退**（v1.10.0 D11 会话隔离修复）
+    # 旧行为是回退到最近入库会话，真机 11-26 21:39 就是这么把另一会话的 mp3 转写
+    # 当成"本次文件内容"塞给模型的。现在按「归属是否已知」二分：session_id 有值即已知，
+    # 已知且该会话无文件 → 明确拒绝并说明，绝不跨会话取内容。
     res_wrong = await plugin.search_file(query="苹果", session_id="not-exist-session")
-    assert "全文" in res_wrong.get("content", ""), f"错误 session_id 应回退: {res_wrong}"
+    assert "全文" not in res_wrong.get("content", ""), (
+        f"错误 session_id 不得回退到其他会话: {res_wrong}"
+    )
+    assert "苹果富含维生素C" not in res_wrong.get("content", ""), (
+        "拒绝回退时不得泄露其他会话的文件正文"
+    )
+    assert "会话隔离" in res_wrong.get("content", "") or "没有已入库" in str(res_wrong.get("content", "")), (
+        f"应给出可理解的原因，实际: {res_wrong}"
+    )
     # 显式传对的 session_id → 直接命中
     res_right = await plugin.search_file(query="苹果", session_id="inject-session")
     assert "全文" in res_right.get("content", ""), f"显式命中不应受影响: {res_right}"
@@ -1081,7 +1096,7 @@ async def _test_plugin_hooks() -> None:
     plugin._store._sessions.update(saved_sessions)
     plugin._store.drop("inject-session")
     assert "还没有已入库的文件" in res_empty.get("content", ""), f"空库应如实报告: {res_empty}"
-    print("[PASS] search_file 会话兜底（空/错 session_id 自动定位最近入库会话，空库如实报告）")
+    print("[PASS] search_file 会话兜底（空 session_id 单会话定位；错 session_id 拒绝回退；空库如实报告）")
 
     # 2a6b. 跨会话兜底收紧（v1.2.1 review 隐私项）：**多个**会话都有文件时，
     #     未指明/指错 session_id 一律拒绝兜底——旧版回退"最近入库会话"，
