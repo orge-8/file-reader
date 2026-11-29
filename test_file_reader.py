@@ -1223,7 +1223,9 @@ async def _test_plugin_hooks() -> None:
     assert "《长评测.txt》概要" in sum_injected, f"注入应含概要标题: {sum_injected[:200]}"
     assert "本文评测了多款产品" in sum_injected, "注入应含概要正文"
     assert len(gen_calls) == 1, f"概要应只生成一次（缓存后跳过），实际 {len(gen_calls)} 次"
-    assert gen_calls[0].get("max_tokens") == 500, f"max_tokens 应取 summary_max_chars: {gen_calls[0]}"
+    assert gen_calls[0].get("max_tokens") == max(
+        int(plugin.config.reader.summary_max_chars) * 2, 1200
+    ), f"max_tokens 应为字数的 2 倍且不低于 1200（思考预算）：{gen_calls[0]}"
     print("[PASS] 大文件概要生成并注入（概要在检索片段前，缓存后不重复生成）")
 
     # 2b1. 二次注入命中缓存：不再调 generate，概要仍注入

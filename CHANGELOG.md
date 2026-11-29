@@ -8,6 +8,7 @@ README 只保留「原理 / 安装 / 配置 / 命令 / 安全策略 / 常见问�
 
 | 版本 | 日期 | 主题 |
 |---|---|---|
+| v1.11.1 | 2026-11-29 | 修「唤醒后没内容可看」：概要 max_tokens 不再被思考预算吃光（500→`max(2×字数,1200)`，空正文按失败处理）+ 唤醒轮改注入文件概览（不再拿 proactive 元指令当检索 query）+ 公告不再承诺「片段会自动附上」、与 persona 的「禁止连续检索超两次」对齐 |
 | v1.11.0 | 2026-11-29 | `search_file` 描述补多轮检索与 subagent 派发指引（deferred 目录可见，引导大文件问答派发子代理；行为逻辑无改动）+ 群聊不再公告「已读入文件」+ 私聊入库完成唤醒 Planner |
 | v1.10.0 | 2026-11-26 | **会话隔离修复** + **文件内嵌图片视觉化** + **图片送模型前压缩** + **jieba 分词开关** + **zip 单层解析**；同一批还含图片准确原因/二进制改名防护/双消息同一下载（真机 11-26 00:36 + 21:39 日志）。图片走宿主 `vlm` 任务（docx/pptx/xlsx 内 media、扫描件 PDF 整页、zip 内图片、`file` 段直送图片），8 图/文件 + 闸门 + 日预算 30 张；送模型前本地压到长边 ≤2048、WebP q85 起渐进降到 q70 地板，`max_image_mb` 由「硬拒线」改为「压缩目标」；`search_file` 按「归属是否已知」二分，已知会话无文件时**不再跨会话回退**；BM25 可选 jieba 分词（默认 bigram 不变） |
 | v1.9.2 | 2026-11-21 | 修复纯音频 MP4 被误判成视频（真机 11-21 11:59 日志）：无扩展名占位名内容嗅探时，mp4/mov 容器命中后读 moov 轨道（trak/mdia/hdlr），只有 soun 轨判音频走 Omni、含 vide 轨才走视频；修「12.mp3 实为 MP4 封装音频却被当 附件.mp4 送进视频通道」 |
@@ -54,6 +55,84 @@ README 只保留「原理 / 安装 / 配置 / 命令 / 安全策略 / 常见问�
 | v1.0.3 | 2026-09-02 |  |
 | v1.0.2 | 2026-09-02 |  |
 | v1.0.1 | 2026-09-02 |  |
+
+---
+
+## v1.11.1（2026-11-29）修「唤醒后没内容可看」的三个断点
+
+> v1.11.0 的私聊唤醒**链路是通的**：真机 planner 记录的 `request_items` 里能看到
+> `<plugin_proactive_task id="proactive:org.mai-mai.file-reader:…">`，模型也正确理解
+> （reasoning："The file is now parsed: 204 段, ~165375 字"）。
+> 但唤醒之后它**手上什么都没有**，三个断点叠加，最后只能回
+> 「这份终于能读了，两百来段、十六万字；你想让我拿它做什么？」
+
+### 1. 概要 max_tokens 不再等于「字数」
+
+`[reader].summary_max_chars=500` 同时被写进 prompt 的「不超过 500 字」和 `max_tokens`。
+真机宿主日志：`模型LongCat-2.5 因为达到最大输出 token 限制（max_tokens=500，任务=utils）`——
+带思考的模型把 500 个 token 全花在 reasoning 上，`success=True` 但 `response=""`，
+而旧日志照样打「已生成文件 附件 的概要（0 字）」，排查时看不出异常。
+
+- `max_tokens` 改为 `max(summary_max_chars * 2, 1200)`（中文 1 字约 1~1.5 token，再给思考留余量）
+- prompt 里的「不超过 N 字」仍用 `summary_max_chars`，截断也仍按字数
+- **`success=True` 但正文为空按失败处理**：打 warning「概要返回空文本（模型可能把 N token
+  预算用在思考上）」，返回空串，由调用方写入 600s 冷却——不再打印「已生成」
+
+### 2. 唤醒轮改注入文件概览，不再拿元指令当检索 query
+
+`inject_file_context` 取「最后一条 user item 的文本」当检索问题。而 proactive 轮的最后
+一条 user item 正是插件自己注入的 `<plugin_proactive_task …>插件请求你主动处理一轮聊天…`。
+拿这段元指令去 embed 一份 16 万字的文档几乎必然无命中，而 v1.3.0 的决策是
+**无命中就不注入**；概要又是空的（见第 1 条），兜底也进不去 → 零注入。
+
+- 新增 `_is_file_ready_proactive()`：识别 `<plugin_proactive_task` + 本插件 `plugin_id`
+- 命中时不检索，直接注入「文件名 / 段数 / 字数 / 概要（就绪则附，否则写明「概要尚未生成，
+  需要具体内容请用 search_file 检索」）」，`kind="ready-overview"`
+- **只认本插件的 proactive**：别的插件（定时提醒等）的主动任务不受影响
+- 小文件仍先走全文直注，概览不会抢走全文
+- **不动** v1.3.0「检索无命中不注入」的决策——兜底只加在唤醒轮这一个分支
+
+### 3. 公告去掉空头支票，与 persona 对齐
+
+`announce_file_context` 四段（文档/音频/视频/图片）原本写：
+
+> 本会话已读入文件：《附件》（合计约 165375 字）。**相关片段会在生成回复时自动附上**，
+> **规划阶段不需要再调用文件读取工具**；需要精确定位某段时用 search_file。
+
+前半句在 16 万字 + 唤醒轮下不成立（见第 2 条）；后半句在语义上等于「不要查」，
+与 persona 的「凡是需要两次以上查询的任务，必须派发 subagent」互相抵消——真机 reasoning
+显示模型至少四次想调 `search_file` 又放弃。
+
+- 非直注供给措辞：「相关片段会在生成回复时自动附上」→「相关片段会按你的问题检索后自动附上」
+  （直注分支的「全文会在生成回复时自动附上」不变，`test_audio` / `test_file_reader` 依赖它）
+- 出口指引（四处）：「规划阶段不需要再调用文件读取工具；需要精确定位某段时用 search_file。」
+  →「需要具体内容时用 search_file 检索；要多次检索或会返回大量原文，派 subagent 并把
+  search_file 授权给它。」
+
+### 4. 工具描述去掉「你也可以自己连续查几次」
+
+v1.11.0 刚加的这句与 persona 里「禁止自己连续调用检索工具超过两次」方向相反，
+真机 reasoning 反复「先试试 search_file」又放弃，就是在两条指令之间摇摆。
+改为「需要多次检索、或会返回大量原文的任务，请派发 subagent 并把 search_file 授权给它」。
+其余四条契约（小文件返回全文、无命中文案逐字、最多 2~3 次、task 自包含）不变。
+
+### 版本与配置
+
+- 插件版本 `1.11.0` → `1.11.1`（PATCH：文案 + 缺陷修复，**无新增配置键**）
+- `config_version` → `1.11.1`：仓库守卫 `tests/test_video_message.py::test_config_defaults_v191`
+  直接断言 `config_version == manifest.version`，PATCH 也必须同步（v1.9.2 同样如此）
+- 检索 / 向量化 / 分块 / 轮数配额 / 会话解析算法零改动
+
+### 测试
+
+- 新增 `tests/test_v1111_ready_overview.py`（12 个用例）：max_tokens 公式、空正文按失败处理
+  并进冷却、正常概要仍写入、唤醒轮注入概览且不触发 embedding、概览含/缺概要两种形态、
+  非本插件 proactive 不兜底、小文件仍走全文直注、公告新措辞（含直注契约保留）、
+  描述不含「自己连续查几次」、config_version 与 manifest 同步
+- 更新 `test_file_reader.py` 的 `max_tokens == 500` 断言为 `max(字数×2, 1200)`
+- 2 处变异验证：`token_budget` 退回 `max_len` → 1 红；去掉唤醒轮分支 → 3 红
+- `pytest tests/` 557 passed；`test_file_reader.py` 全部通过
+- 测试环境：maibot-plugin-sdk 2.23.0（devkit venv；未装 jieba，BM25 走 bigram 兜底）
 
 ---
 

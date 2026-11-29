@@ -367,7 +367,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.11.0", description="配置版本（v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="1.11.1", description="配置版本（v1.11.1：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -3922,6 +3922,11 @@ class FileReaderPlugin(MaiBotPlugin):
         """为单个大文件生成 LLM 概要；失败返回空串（静默降级，不影响检索）。"""
         source_chars = max(1000, int(self.config.reader.summary_source_chars))
         max_len = max(100, int(self.config.reader.summary_max_chars))
+        # v1.11.1：max_tokens 不再等于「字数」。真机 11-29 14:33 证据：宿主给出
+        # `max_tokens=500，任务=utils`，模型是带思考的 LongCat-2.5，500 个 token 全花在
+        # reasoning 上，正文为空——而日志照旧打「已生成…（0 字）」，看起来像成功。
+        # 中文 1 字约 1~1.5 token，再给思考留余量：2 倍 + 1200 下限。
+        token_budget = max(max_len * 2, 1200)
         source = self._sample_text_for_summary(entry, source_chars)
         if not source.strip():
             return ""
@@ -3931,13 +3936,22 @@ class FileReaderPlugin(MaiBotPlugin):
             f"文档名：{entry.file_name}\n\n{source}"
         )
         try:
-            result = await self.ctx.llm.generate(prompt=prompt, max_tokens=max_len)
+            result = await self.ctx.llm.generate(prompt=prompt, max_tokens=token_budget)
             if not isinstance(result, dict) or not result.get("success"):
                 self.ctx.logger.warning(
                     "文件 %s 概要生成失败: %s", entry.file_name, result if not isinstance(result, dict) else result.get("reasoning", "unknown")
                 )
                 return ""
             text = str(result.get("response", "")).strip()
+            # v1.11.1：success=True 但正文为空是本次真机的实际形态（思考预算吃满）。
+            # 这不能算成功——旧版在这里直接打「已生成…（0 字）」，排查时看不出异常。
+            if not text:
+                self.ctx.logger.warning(
+                    "文件 %s 概要返回空文本（模型可能把 %d token 预算用在思考上），本次按失败处理",
+                    entry.file_name,
+                    token_budget,
+                )
+                return ""
             if len(text) > max_len:
                 text = text[:max_len]
             self.ctx.logger.info(
@@ -4247,7 +4261,7 @@ class FileReaderPlugin(MaiBotPlugin):
                 supply = (
                     "全文会在生成回复时自动附上"
                     if self._full_text_within_limit(vs) is not None
-                    else "相关片段会在生成回复时自动附上"
+                    else "相关片段会按你的问题检索后自动附上"
                 )
                 # v1.5.1：音频与文档分开公告。真机 11-16 22:01：公告只说「已读入
                 # mp3（817 字）」，planner 按「mp3 不可能有文本」的常识自我否定
@@ -4272,7 +4286,8 @@ class FileReaderPlugin(MaiBotPlugin):
                         listed += f" 等 {len(names)} 个"
                     parts.append(
                         f"本会话已读入文件：{listed}（合计约 {total} 字）。{supply}，"
-                        "规划阶段不需要再调用文件读取工具；需要精确定位某段时用 search_file。"
+                        "需要具体内容时用 search_file 检索；要多次检索或会返回大量原文，"
+                        "派 subagent 并把 search_file 授权给它。"
                     )
                 if audio_entries:
                     names = [str(e.file_name) for e in audio_entries]
@@ -4284,7 +4299,8 @@ class FileReaderPlugin(MaiBotPlugin):
                         f"本会话的音频文件：{listed} 已由音频理解模型完整听过，"
                         f"并转成理解文本入库（合计约 {total} 字，转写或赏析）。{supply}。"
                         "你可以据此谈论音频内容、给出听感与评价，不要声称自己听不了音频；"
-                        "规划阶段不需要再调用文件读取工具，需要精确定位某段时用 search_file。"
+                        "需要具体内容时用 search_file 检索；要多次检索或会返回大量原文，"
+                        "派 subagent 并把 search_file 授权给它。"
                     )
                 # v1.8.0：视频与音频同理——明说「已看过、文本就是看+听的结果」，
                 # 否则 planner 会按「视频不可能有文本」的常识自我否定（v1.5.1 教训翻版）。
@@ -4298,7 +4314,8 @@ class FileReaderPlugin(MaiBotPlugin):
                         f"本会话的视频文件：{listed} 已由视频理解模型完整看过（画面+音轨），"
                         f"并转成理解文本入库（合计约 {total} 字，画面描述与语音转写）。{supply}。"
                         "你可以据此谈论视频内容，不要声称自己看不了视频；"
-                        "规划阶段不需要再调用文件读取工具，需要精确定位某段时用 search_file。"
+                        "需要具体内容时用 search_file 检索；要多次检索或会返回大量原文，"
+                        "派 subagent 并把 search_file 授权给它。"
                     )
                 # v1.10.0：图片与音视频同理——明说「已看过并描述成文本」，
                 # 否则 planner 会按「图片不可能有文本」自我否定（v1.5.1 教训第三次翻版）。
@@ -4313,7 +4330,8 @@ class FileReaderPlugin(MaiBotPlugin):
                         f"（合计约 {total} 字）。{supply}。"
                         "你可以据此谈论画面内容（物体、文字、布局、图表数据），"
                         "不要声称自己看不了图片；"
-                        "规划阶段不需要再调用文件读取工具，需要精确定位某段时用 search_file。"
+                        "需要具体内容时用 search_file 检索；要多次检索或会返回大量原文，"
+                        "派 subagent 并把 search_file 授权给它。"
                     )
             if parsing:
                 parts.append(self._parsing_notice(parsing))
@@ -4385,6 +4403,17 @@ class FileReaderPlugin(MaiBotPlugin):
 
             # 用最近一条用户消息做查询（简化：取最后一条 user item 的文本）
             raw_query = self._extract_last_user_query(items)
+            # v1.11.1：文件就绪唤醒轮的特殊处理。真机 11-29 14:32 证据：
+            # 插件用 maisaka.proactive.trigger 唤醒 Planner 后，本轮最后一条 user item
+            # 就是那段 `<plugin_proactive_task …>插件请求你主动处理一轮聊天…` 元指令。
+            # 拿它去 embed 一份 16 万字的文档几乎必然无命中，而无命中就不注入
+            # （v1.3.0 的决策），于是模型手上什么都没有，只能回「你想让我拿它做什么」。
+            # 这里改用概览兜底：至少让它知道文件多大、段数、以及概要（就绪时）。
+            if raw_query and self._is_file_ready_proactive(raw_query):
+                self.ctx.logger.info("文件就绪唤醒轮：注入文件概览代替检索（避免拿元指令当查询）")
+                return self._inject_items(
+                    items, kwargs, self._build_ready_overview(vs), kind="ready-overview"
+                )
             if not raw_query:
                 return {"action": "continue"}
             query, _original = self._rewrite_query(items, raw_query)
@@ -4476,6 +4505,33 @@ class FileReaderPlugin(MaiBotPlugin):
                         if t:
                             return t
         return ""
+
+    @staticmethod
+    def _is_file_ready_proactive(text: str) -> bool:
+        """本轮是否为「文件就绪」唤醒（v1.11.1）。
+
+        宿主把 proactive 任务正文当一条普通 user item 塞进上下文，所以
+        `_extract_last_user_query` 会把它当用户提问取出来。判定条件是
+        `<plugin_proactive_task …>` 且 plugin_id 是本插件——别的插件的主动任务
+        （定时提醒等）不该触发文件概览。
+        """
+        t = str(text or "")
+        return "<plugin_proactive_task" in t and 'plugin_id="org.mai-mai.file-reader"' in t
+
+    def _build_ready_overview(self, vs: Any) -> str:
+        """唤醒轮的注入内容：文件名 / 段数 / 字数 / 概要（就绪则附）。
+
+        刻意只给事实，不给「请这样回答」——语气归 persona。
+        概要没就绪时明确写出来，免得模型以为这份文件没有内容。
+        """
+        lines = ["以下是本会话已就绪的文件（本轮由文件解析完成唤醒，用户还没提出具体问题）："]
+        for entry in vs.files.values():
+            head = f"《{entry.file_name}》{len(entry.chunks)} 段，约 {entry.total_chars()} 字"
+            if entry.summary:
+                lines.append(f"{head}；概要：{entry.summary}")
+            else:
+                lines.append(f"{head}；概要尚未生成，需要具体内容请用 search_file 检索")
+        return "\n".join(lines)
 
     @staticmethod
     def _make_system_item(text: str, kind: str = "context") -> dict[str, Any]:
@@ -4919,11 +4975,10 @@ class FileReaderPlugin(MaiBotPlugin):
             # v1.11.0：解析未完成时 search_file 同样返回上面那句「未检索到」，
             # 而 _parsing_notice 又要求「不要重复调用文件读取工具」——不加这句会正面打架。
             "若公告或提示说文件仍在解析，说明还没读完，此时不要反复重试，等入库后再查。"
-            # v1.11.0：deferred 工具的描述每轮都在 Planner 眼里（宿主
-            # runtime.build_deferred_tools_reminder），Planner 自己 tool_search 后也能直接调，
-            # 所以这里把两条路径并列写，别让 Planner 以为只能走子代理。
-            "这类要反复检索、返回片段又多的任务，你也可以自己连续查几次；"
-            "片段量很大时建议派发 subagent 并把 search_file 授权给它，"
+            # v1.11.1：删掉 v1.11.0 那句「你也可以自己连续查几次」。真机 reporter 记录显示
+            # Planner 会在这句与 persona 的「禁止自己连续调用检索工具超过两次」之间摇摆，
+            # 四条 reasoning 反复「先试试 search_file」又放弃。改为与 persona 同向：多次检索 → 子代理。
+            "需要多次检索、或会返回大量原文的任务，请派发 subagent 并把 search_file 授权给它，"
             "task 里写清要查的问题、涉及的文件名和期望的结论形式；"
             "子代理只把结论交回，原始片段不占你的上下文。"
         ),

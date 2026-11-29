@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "org.mai-mai.file-reader",
-  "version": "1.11.0",
+  "version": "1.11.1",
   "name": "文件读取（File Reader）",
   "description": "解析 QQ 群/私聊上传的文件（pdf/docx/xlsx/pptx/epub/html/csv/zip/代码/文本/音频/视频/图片等），分块后做「向量 + BM25」混合检索，把最相关内容注入 LLM 上下文，实现低开销文件问答。音频经 Omni 模型转写、视频经视觉模型理解后入库，追问免费。文件内嵌图片（docx/pptx/xlsx 内 media、扫描件 PDF 整页、zip 内图片）与直接发送的图片文件经宿主 vlm 任务生成描述后一并入库，走宿主已配的视觉模型、无需额外密钥。图片送模型前先本地压缩（长边 2048、WebP q85 起、渐进降质到 q70 地板），把超大图救回可识别范围并省下传输字节。音视频与图片均有大小/尺寸闸门、每日预算与部分放行策略，超限只登记不解析、正文照常读取。BM25 分词可选 jieba（默认零依赖的二元组）。URL 下载默认只允许 QQ 文件域并拒绝内网地址。参考 astrbot_plugin_file_reader_pro 移植。",
   "author": {
