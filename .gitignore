@@ -19,3 +19,11 @@ htmlcov/
 
 # 测试运行日志
 /logs/
+
+# 编码助手手册只留本地，不推远端（2026-12-20 约定）
+AGENTS.md
+
+# 开发过程文档只留本地，不推远端（2026-12-20 约定）
+docs/decisions-*
+docs/experiments-*
+docs/architecture-*

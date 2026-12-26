@@ -30,6 +30,10 @@ class MemoryBudgetExceeded(RuntimeError):
         self.budget = budget
 
 
+class EntrySuperseded(RuntimeError):
+    """补向量回填时发现同名文件已被新内容替换，放弃旧重试包（v1.12.0）。"""
+
+
 class EmbeddingFailed(RuntimeError):
     """embedding 失败并携带已完成的分块，供插件写磁盘重试包。
 
@@ -95,10 +99,18 @@ class FileEntry:
     # 整份都是描述（正文为空），Planner 公告若把它当普通文档说「已读入文件」，
     # 模型会以为自己读到的是文字材料而不敢谈画面内容——与 is_audio 同一个坑。
     is_image: bool = False
+    # v1.12.0：原始内容指纹（sha256）。背景向量回填据此确认同名条目还是同一份内容，
+    # 防止把旧重试包回填到用户已经重发的新版文件上。
+    sha256: str = ""
 
     def __post_init__(self) -> None:
         if not self.last_used:
             self.last_used = self.upload_time
+
+    @property
+    def has_vectors(self) -> bool:
+        """是否带向量（v1.12.0：纯词法入库的条目向量为空）。"""
+        return bool(len(self.vectors))
 
     def total_chars(self) -> int:
         """原文长度：优先 source_chars，旧数据回退分块拼接长度。"""
@@ -140,6 +152,22 @@ class FileEntry:
         一份正文。概要完成后调用本方法；小文件直注路径仍会按需重建。
         """
         self._full_text_cache = ""
+
+
+def entry_heap_bytes(entry: FileEntry) -> int:
+    """单个条目的近似堆占用（v1.13.0 从 VectorStore._entry_bytes 提出，供持久化装载预算用）。"""
+    total = sys.getsizeof(entry)
+    for chunk in entry.chunks:
+        total += sys.getsizeof(chunk)
+    vectors = entry.vectors
+    if np is not None and isinstance(vectors, np.ndarray):
+        total += int(vectors.nbytes)
+    else:
+        try:
+            total += sum(sys.getsizeof(v) + sum(sys.getsizeof(x) for x in v) for v in vectors)
+        except TypeError:
+            pass
+    return total
 
 
 def _cosine(a: Any, b: Any) -> float:
@@ -215,6 +243,8 @@ class VectorStore:
         budget_bytes: Optional[int] = None,
         other_bytes: int = 0,
         lexical_token_budget: int = 0,
+        use_embedding: bool = True,
+        digest: str = "",
     ) -> FileEntry:
         """解析文本 → 分块 → 向量化 → 存入。
 
@@ -222,6 +252,7 @@ class VectorStore:
         - embedding 失败抛 `EmbeddingFailed`，携带 chunks 供磁盘重试包复用；
         - 入库阶段预建 BM25 与向量矩阵，首次查询不再同步做重 CPU；
         - 核心数据预算在提交前检查，超限抛 `MemoryBudgetExceeded` 且旧 entry 不变。
+        v1.12.0：`use_embedding=False` 时不调向量模型、直接以纯词法入库（embed_mode=off）。
         """
         t_begin = time.perf_counter()
         # 递归分块是 CPU 密集任务，进线程避免冻结事件循环
@@ -245,6 +276,8 @@ class VectorStore:
                 lexical_token_budget=lexical_token_budget,
                 timing=timing,
                 _chunk_seconds=t_chunked - t_begin,
+                use_embedding=use_embedding,
+                digest=digest,
             )
         except EmbeddingFailed:
             raise
@@ -271,21 +304,30 @@ class VectorStore:
         lexical_token_budget: int = 0,
         timing: Optional[dict] = None,
         _chunk_seconds: float = 0.0,
+        use_embedding: bool = True,
+        digest: str = "",
+        require_digest: str = "",
     ) -> FileEntry:
         """对已分块文本执行 embedding 与提交（v1.6.0）。
 
         磁盘重试包直接走这里：不再解析、不再分块、音频/视频不再调用理解模型。
+        v1.12.0：
+        - `use_embedding=False`：跳过向量模型，以纯词法条目提交（embed_mode=off / 失败降级）；
+        - `require_digest`：仅当库内同名条目仍是这份内容时才提交（补向量回填防覆盖新版文件）。
         """
         if not chunks:
             raise ValueError("文件内容为空，无可向量化文本")
         t_begin = time.perf_counter()
-        try:
-            vectors = await self._embed(chunks)
-        except Exception as e:  # noqa: BLE001
-            raise EmbeddingFailed(e, chunks, source_chars, is_audio, is_video, is_image) from e
+        if use_embedding:
+            try:
+                vectors = await self._embed(chunks)
+            except Exception as e:  # noqa: BLE001
+                raise EmbeddingFailed(e, chunks, source_chars, is_audio, is_video, is_image) from e
+        else:
+            vectors = []
         t_embedded = time.perf_counter()
 
-        if np is not None:
+        if use_embedding and np is not None:
             try:
                 vectors = np.asarray(vectors, dtype="float32")
                 if vectors.ndim == 2 and vectors.size:
@@ -304,6 +346,7 @@ class VectorStore:
             is_audio=bool(is_audio),
             is_video=bool(is_video),
             is_image=bool(is_image),
+            sha256=str(digest or ""),
         )
         await asyncio.to_thread(
             self._commit_entry,
@@ -311,6 +354,7 @@ class VectorStore:
             budget_bytes,
             other_bytes,
             lexical_token_budget,
+            require_digest,
         )
         if timing is not None:
             t_done = time.perf_counter()
@@ -323,18 +367,7 @@ class VectorStore:
         return entry
 
     def _entry_bytes(self, entry: FileEntry) -> int:
-        total = sys.getsizeof(entry)
-        for chunk in entry.chunks:
-            total += sys.getsizeof(chunk)
-        vectors = entry.vectors
-        if np is not None and isinstance(vectors, np.ndarray):
-            total += int(vectors.nbytes)
-        else:
-            try:
-                total += sum(sys.getsizeof(v) + sum(sys.getsizeof(x) for x in v) for v in vectors)
-            except TypeError:
-                pass
-        return total
+        return entry_heap_bytes(entry)
 
     def core_bytes(self, *, include_matrix: bool = True) -> int:
         with self._lock:
@@ -353,9 +386,16 @@ class VectorStore:
         budget_bytes: Optional[int],
         other_bytes: int,
         lexical_token_budget: int,
+        require_digest: str = "",
     ) -> None:
         """在 worker 线程中原子提交 entry，并预建索引。"""
         with self._lock:
+            if require_digest:
+                cur = self._files.get(entry.file_name)
+                if cur is None or cur.sha256 != require_digest:
+                    raise EntrySuperseded(
+                        f"同名文件「{entry.file_name}」已被替换或清理，放弃旧内容的补向量回填"
+                    )
             old = self._files.get(entry.file_name)
             old_bytes = self._entry_bytes(old) if old is not None else 0
             core_without_old = self.core_bytes(include_matrix=False) - old_bytes
@@ -603,6 +643,66 @@ class VectorStore:
                 return self._lexical.search(query, k or self.retrieve_top_k)
         except Exception:  # noqa: BLE001  词法检索是增强路径，绝不能影响主流程
             return []
+
+    @property
+    def lexical_active(self) -> bool:
+        """词法索引当前是否在工作（未因预算/超限停用；v1.12.0 供「两路全挂」判定）。"""
+        return not self._lexical.disabled
+
+    # ── 持久化恢复与向量失效（v1.13.0） ──────────────────────────
+    def restore_entries(self, entries: List[FileEntry]) -> None:
+        """启动时批量恢复持久化条目：不调 embedding，一次建好词法与向量矩阵。"""
+        if not entries:
+            return
+        with self._lock:
+            for entry in entries:
+                self._files[entry.file_name] = entry
+                self._lexical.replace(entry.file_name, entry.chunks)
+            self._lexical.ensure_index()
+            self._mat_cache = None
+            self._mat_index = []
+            self._mat_fp = None
+            self.last_matrix_seconds = 0.0
+            if self.retrieve_use_matrix and np is not None:
+                self._build_matrix()
+
+    @property
+    def vector_dim(self) -> int:
+        """库内向量维度：0 = 无向量；正整数 = 统一维度；-1 = 混合维度（换过模型）。"""
+        with self._lock:
+            dims: set[int] = set()
+            for entry in self._files.values():
+                if not entry.has_vectors:
+                    continue
+                vecs = entry.vectors
+                if np is not None and isinstance(vecs, np.ndarray):
+                    if vecs.ndim == 2 and vecs.shape[1]:
+                        dims.add(int(vecs.shape[1]))
+                else:
+                    try:
+                        dims.add(len(vecs[0]))
+                    except (TypeError, IndexError):
+                        pass
+            if not dims:
+                return 0
+            return dims.pop() if len(dims) == 1 else -1
+
+    def drop_all_vectors(self) -> int:
+        """清空库内所有条目的向量（v1.13.0：嵌入模型/维度变化后降级纯词法、待后台重算）。
+
+        返回被清空向量的条目数。词法索引与 chunks 原样保留，文件立刻可按关键词检索。
+        """
+        with self._lock:
+            dropped = 0
+            for entry in self._files.values():
+                if entry.has_vectors:
+                    entry.vectors = []
+                    dropped += 1
+            if dropped:
+                self._mat_cache = None
+                self._mat_index = []
+                self._mat_fp = None
+            return dropped
 
     @property
     def lexical_state(self) -> dict:

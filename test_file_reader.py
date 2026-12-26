@@ -43,6 +43,16 @@ def _fake_embed(texts):
     return {"results": [{"embedding": v} for v in vecs]}
 
 
+def _reset_persisted_state(plugin) -> None:
+    """v1.13.0：直跑脚本要求可重复——on_load 会把上次落盘的文件恢复进内存，
+    导致「重发同一文件直接复用」等断言串味。这里只清内存态（库/重发缓存/落盘索引），
+    不删磁盘文件。"""
+    plugin._store._sessions.clear()
+    plugin._hash_index.clear()
+    if hasattr(plugin, "_persist_meta"):
+        plugin._persist_meta.clear()
+
+
 async def _test_modules() -> None:
     """模块级测试：分块 / 类型表 / 解析 / 检索 / 清理。"""
     # 1. 分块器
@@ -185,6 +195,7 @@ async def _test_plugin_hooks() -> None:
     runner = PluginTestRunner(_PLUGIN_DIR)
     plugin = await runner.setup()
     await plugin.on_load()
+    _reset_persisted_state(plugin)
 
     # 0. 装饰器绑定正确性（v1.0.16 真机 19:15 日志教训）：@Tool/@HookHandler/@Command
     #    装饰器绑定紧随其后的函数。v1.0.15 曾把辅助方法插在装饰器与工具函数之间，
@@ -1171,12 +1182,11 @@ async def _test_plugin_hooks() -> None:
     plugin._store.drop("inject-session")
     print("[PASS] search_file 跨会话兜底收紧（多会话歧义拒绝兜底、拒绝不泄露内容、显式 session_id 各自命中）")
 
-    # ─── 2b. 大文件 LLM 概要（v1.0.17；v1.0.18 C4 后同步行为需显式开 summary_await_on_inject） ───
+    # ─── 2b. 大文件 LLM 概要（v1.0.17；v2.0.0 起始终异步生成、summary_await_on_inject 已删） ───
     # FakeHost 的 llm.generate 未模拟能力返回 {"success": True}（无 response 字段），
     # 概要用例需要可控 fake：直接替换 plugin.ctx.llm.generate
     plugin._store._sessions.pop(("summary-session", "summary-session"), None)
     plugin.config.reader.direct_inject_max_chars = 6000
-    plugin.config.reader.summary_await_on_inject = True  # 2b 组保 v1.0.17 同步行为（C4 默认 false）
     vs_sum = plugin._store.get_or_create(
         "summary-session", "summary-session", plugin._embed,
         plugin.config.reader.chunk_size, plugin.config.reader.chunk_overlap,
@@ -1202,6 +1212,9 @@ async def _test_plugin_hooks() -> None:
         return {"success": True, "response": "本文评测了多款产品，分为三个部分。", "model": "fake"}
 
     plugin.ctx.llm.generate = _good_generate
+    # v2.0.0：概要始终异步——先驱动后台任务跑完（等价旧同步路径的「首问即带概要」）
+    plugin._ensure_summary_async(vs_sum.files["长评测.txt"], "summary-session", "summary-session")
+    await asyncio.gather(*list(plugin._bg_tasks), return_exceptions=True)
     items_sum = [
         {
             "item_type": "UserMessageItem",
@@ -1328,7 +1341,7 @@ async def _test_plugin_hooks() -> None:
     assert vs_tiny.files["便签.txt"].summary == "", "小文件不应有概要"
     print("[PASS] 阈值内小文件不生成概要（直注路径零 LLM 概要调用）")
 
-    # ─── 2b5/2b6/2b7. 概要异步化（v1.0.18 C4，默认 summary_await_on_inject=false） ───
+    # ─── 2b5/2b6/2b7. 概要异步化（v2.0.0 起唯一路径） ───
     # 先排空 2a2 遗留的后台概要任务（阈值调成 10 时营养笔记也变「大文件」，
     # 其后台任务持有 generate 引用，若拖到 2b5 的慢 generate 期间执行会污染计数）
     for _ in range(10):
@@ -1338,8 +1351,6 @@ async def _test_plugin_hooks() -> None:
     plugin._summary_failed_ts.clear()
     plugin._inject_memo.clear()
     plugin._store._sessions.pop(("async-sum-session", "async-sum-session"), None)
-    plugin.config.reader.summary_await_on_inject = False
-    plugin.config.reader.summary_retry_interval = 600.0
     plugin._summary_failed_ts.clear()
     vs_asum = plugin._store.get_or_create(
         "async-sum-session", "async-sum-session", plugin._embed,
@@ -1441,9 +1452,7 @@ async def _test_plugin_hooks() -> None:
     assert len(asum_gen_calls) == 2, f"冷却清除后应重新尝试: {len(asum_gen_calls)}"
     print("[PASS] 概要失败冷却（600s 内不重试，清除冷却后恢复）")
 
-    # 恢复 2b 组的同步配置 + 清理异步概要会话
-    plugin.config.reader.summary_await_on_inject = True
-    plugin.config.reader.summary_retry_interval = 600.0
+    # 清理异步概要会话（v2.0.0：概要相关配置键已删，冷却间隔固定 600s）
     plugin._summary_failed_ts.clear()
     plugin._inject_memo.clear()
     plugin._store._sessions.pop(("async-sum-session", "async-sum-session"), None)
@@ -1833,6 +1842,7 @@ async def _test_download_redirect_guard() -> None:
     # setup() 只建实例，不跑生命周期；走一遍 on_load 顺带覆盖 v1.2.0 新增的
     # 「下载安全策略自检」不会抛异常，on_unload 取消后台任务也一并回归。
     await runner.run_lifecycle()
+    _reset_persisted_state(plugin)
     public_host = "93.184.216.34"  # 公网 IP 字面量，getaddrinfo 不做网络查询
     base = f"http://{public_host}"
 
@@ -2108,6 +2118,7 @@ async def _test_dual_download_merge() -> None:
     runner = PluginTestRunner(_PLUGIN_DIR)
     plugin = await runner.setup()
     await runner.run_lifecycle()
+    _reset_persisted_state(plugin)
     # 用例只关心「取字节被调用几次」，不关心回执；静默避免噪声
     plugin.config.reader.silent_errors = True
 

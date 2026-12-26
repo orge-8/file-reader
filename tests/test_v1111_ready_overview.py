@@ -133,9 +133,14 @@ def test_empty_summary_is_failure_not_success(caplog):
         assert not any("已生成文件" in r.getMessage() for r in caplog.records), \
             "空结果不得打印「已生成」"
 
-        # 调用方（同步路径）应把空串当失败：不写 entry.summary，并记冷却
-        plugin.config.reader.summary_await_on_inject = True
-        asyncio.run(plugin._ensure_summary(vs, "empty"))
+        # v2.0.0：summary_await_on_inject 已删，概要始终异步生成——等后台任务跑完再断言
+        async def _run_ensure():
+            await plugin._ensure_summary(vs, "empty")
+            tasks = list(plugin._bg_tasks)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        asyncio.run(_run_ensure())
         assert entry.summary == "", "空概要不得写入 entry.summary"
         assert plugin._summary_failed_ts, "应记录失败冷却，避免每次注入都重试"
     finally:

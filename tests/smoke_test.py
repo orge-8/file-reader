@@ -478,7 +478,6 @@ def check_self_report_warns_on_risky_config() -> list[str]:
         runner = Runner(config_overrides={
             "reader.download_url_policy": "off",
             "reader.download_allow_private_hosts": True,
-            "reader.insecure_download": True,
         })
         asyncio.run(runner.plugin.on_load())
         asyncio.run(runner.plugin.on_unload())
@@ -488,31 +487,9 @@ def check_self_report_warns_on_risky_config() -> list[str]:
             target.setLevel(level)
 
     joined = "\n".join(capture.lines)
-    for keyword in ("download_url_policy=off", "download_allow_private_hosts", "insecure_download"):
+    for keyword in ("download_url_policy=off", "download_allow_private_hosts"):
         if keyword not in joined:
             failures.append(f"风险配置 {keyword} 没有在启动自检里告警")
-
-    # v1.2.1：napcat.verify_ssl=false 且 http_url 是 https 地址 → 必须告警
-    # （存量实例的 config.toml 不会跟随新默认值 true，只能靠这条启动告警兜住）
-    capture2 = _LogCapture()
-    for target in targets:
-        target.addHandler(capture2)
-        target.setLevel(logging.DEBUG)
-    try:
-        runner_https = Runner(config_overrides={
-            "napcat.enabled": True,
-            "napcat.http_url": "https://napcat.example:3001",
-            "napcat.verify_ssl": False,
-        })
-        asyncio.run(runner_https.plugin.on_load())
-        asyncio.run(runner_https.plugin.on_unload())
-    finally:
-        for target, level in previous_levels:
-            target.removeHandler(capture2)
-            target.setLevel(level)
-    joined2 = "\n".join(capture2.lines)
-    if "napcat.verify_ssl" not in joined2:
-        failures.append("verify_ssl=false 且 https 地址时，启动自检没有告警 napcat.verify_ssl")
     return failures
 
 

@@ -117,8 +117,12 @@ def test_notice_delivered_once():
     assert FileReaderPlugin._take_notice(stub, "s1") == ""
 
 
-def test_notice_ttl_expires():
-    stub = _stub(parse_notice_ttl=1)
+def test_notice_ttl_expires(monkeypatch):
+    # v2.0.0：parse_notice_ttl 已收敛为 fr_consts.PARSE_NOTICE_TTL 常量
+    import fr_consts
+
+    monkeypatch.setattr(fr_consts, "PARSE_NOTICE_TTL", 1)
+    stub = _stub()
     FileReaderPlugin._add_notice(stub, "s1", "a.doc", "旧版格式")
     stub._file_notices["s1"][0]["ts"] = time.time() - 10
     assert FileReaderPlugin._take_notice(stub, "s1") == ""

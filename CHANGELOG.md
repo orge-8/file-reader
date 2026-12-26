@@ -8,6 +8,10 @@ README 只保留「原理 / 安装 / 配置 / 命令 / 安全策略 / 常见问�
 
 | 版本 | 日期 | 主题 |
 |---|---|---|
+| v2.0.0 | 2026-12-26 | **配置简化**：107 项 → 可见 42（全配中文显示名）/ 隐藏保留 39（config.toml 仍可覆盖）/ 删除 26（固定为 `fr_consts.py` 常量，旧键启动打一行中文警告）；用户圈回可见 16 项（tokenizer、audio 全部 8 项、video 全部 10 项、image 部分闸门/输出项） |
+| v1.13.0 | 2026-12-25 | 会话文件库持久化：**重启后文件仍可读**——每会话落盘 chunks+向量+元数据（`<data_dir>/file_reader/persist/`），启动同步恢复（保留期过滤 + `data_budget_mb` 内从最近使用装入）；新增 `reader.persist_disk_budget_mb`（默认 256MB，超限 LRU 淘汰最久未用会话）；嵌入模型维度变化丢旧向量并后台重算 |
+| v1.12.1 | 2026-12-25 | 放宽文件保留期默认值：`file_retention_time` 60→1440 分钟（24 小时滑动续期）、`file_max_rounds` 20→500、`file_absolute_ttl` 720→0（不限绝对寿命）；`data_budget_mb` 保持 192 不变。存量实例 config.toml 里的旧值不会自动跟随 |
+| v1.12.0 | 2026-12-25 | 向量模型不再强制依赖：新增 `reader.embed_mode`（默认 `auto`＝入库失败立即以纯词法条目入库可用、后台继续补向量，恢复后自动升级回向量+词法；`off`＝全程纯词法、绝不调用 `llm.embed`、不写重试包）。关键词模式给模型加说明、`/file_status` 显示模式；纯词法「已检索无命中」不再触发概要兜底；补向量按内容指纹校验、不覆盖同名新版文件 |
 | v1.11.5 | 2026-11-29 | 那份 7.4MB「附件」的真身是 256 万字的 UTF-8 纯文本：补无扩展名文本嗅探（UTF-8→GBK，二进制仍拒）+ 超 `parsed_text_max_chars` 从「整份拒绝」改为截断并在正文与提示里说明「其余内容没有读到」（v1.6.0 裁决变更，理由见条目） |
 | v1.11.4 | 2026-11-29 | 补 RAR/7z/bzip2/xz 魔数辨识（7.4MB 无扩展名附件原报「无法识别文件格式」，无行动建议）+ 失败通知补「这条消息没有可读内容，不要声称已读到」并给投递加日志（此前零日志，无法判断是没投递还是模型没理） |
 | v1.11.3 | 2026-11-29 | 修「不同文件都叫『附件』时互相覆盖」导致整份文档被顶掉（真机 16 万字手册被 3 块扫描件替换）+ 扫描件 PDF 改为渲染前按图片上限截断、提示如实报告「共 N 页 / 只识别 M 页」 |
@@ -61,6 +65,165 @@ README 只保留「原理 / 安装 / 配置 / 命令 / 安全策略 / 常见问�
 | v1.0.1 | 2026-09-02 |  |
 
 ---
+
+## v2.0.0（2026-12-26）配置简化：107 项 → 可见 42 / 隐藏 37 / 删除 28 + 提交前安全整改
+
+**背景**：配置页 7 节 107 个可见字段（`reader` 独占 56），大量偏门调优项平铺，难找且增加误配排查成本。
+经 grill 定稿（`docs/decisions-config-simplify.md`，D1~D11）：
+- 手段 **丙 混合**：常用保留可配；冷门项从模型**真删**（值固定常量）；删除后旧配置键**忽略 + 启动一行中文警告**；
+- 可见项全部配**短中文显示名 + 中文说明**；隐藏项仍可在 `config.toml` 手写覆盖（WebUI 标 `hidden`）；
+- 安全/网络类默认与校验**不放宽**（`whitelist`/`insecure_download=false`/`download_allow_private_hosts=false`/`trust_adapter_urls` 原样保留）；
+- 用户中途把 16 项**圈回可见**（`tokenizer`；audio 全部 8 项；video 全部 10 项；image 的 `max_images_per_file`/`max_image_mb`/`max_media_total_mb`/`inject_images_max_chars`/`max_output_tokens`/`request_timeout`），原拟删除的 7 个媒体项从常量撤出恢复为配置字段。
+
+**最终分类（107 项）**：
+
+| 层 | 数量 | 内容 |
+|---|---|---|
+| T1 WebUI 可见 | 42 | plugin 1（enabled）；reader 9（max_file_size、data_budget_mb、persist_disk_budget_mb、file_retention_time、embed_mode、enable_group、silent_errors、summary_enabled、tokenizer）；napcat 3（enabled、http_url、access_token）；snowluma 1（enabled）；audio 8（全）；video 10（全）；image 10（enabled、task_name、max_images_per_file、max_image_mb、max_media_total_mb、daily_budget、max_output_tokens、request_timeout、inject_images_max_chars、compress_enabled） |
+| T2 隐藏保留 | 39 | reader 32（安全/网络 6 + 适配器/行为开关 + 容量与分块/检索/词法/embed 调优 + 保留期细节 + direct_inject_max_chars 等）；napcat 3（timeout、verify_ssl、cache_dir）；snowluma 4（private/group_file_url_api、trust_adapter_urls、msg_backtrack_api）。模型保留、WebUI hidden、手写 config.toml 仍生效 |
+| T3 真删 | 26 | reader 15（injection_marker、ack_min_chars、summary_await_on_inject、rrf_k、hybrid_candidate_k、lexical_max_tokens/postings/global_max_tokens、retrieve_use_matrix、chunk_merge_enabled、summary_source_chars/retry_interval、inject_memo_ttl、parse_notice_ttl、cleanup_interval）；image 11（concurrency、min_pixels、min_bytes、max_aspect、compress_max_edge/quality/quality_floor/max_retries/max_input_mb/max_pixels/format）。值固定到 `fr_consts.py`（默认值全部不变） |
+
+**行为与实现**：
+
+- 新增 `fr_consts.py`（26 项固定常量）；`plugin.py` 中对应读取全部改读常量；
+  `ack_min_chars` 回执分支、`summary_await_on_inject` 同步概要分支直接删除（概要始终异步生成，不卡 BLOCKING hook）。
+- WebUI 展示层：`_WEBUI_HIDDEN_FIELDS`（按节 39 项）→ `_apply_webui_display_polish` 标 `hidden`；
+  `_WEBUI_LABEL_OVERRIDES` 补齐 T1 42 项短中文显示名（`napcat.access_token` 用「HTTP 访问令牌（Token）」保证含中文）。
+- **旧配置警告**：覆写 `set_plugin_config` 记录原始配置 dict 中残留的已删键，`on_load` 与 `on_config_update`
+  各打一行中文日志「旧配置项已不再生效（v2.0.0 配置简化，以下键已改为固定默认值，可从 config.toml 删除）：…」
+  （只写日志：不刷群、不进模型上下文；隐藏保留字段不告警）。
+- `image` 入口上限报错文案改为「压缩入口上限（固定 20MB）」；`/file_status` 压缩行显示常量值；状态/日志全部中文。
+- 版本 1.13.0 → **2.0.0**（删配置键属破坏性变更）；`config_version` 同步 2.0.0；
+  `_manifest.json` 描述补配置简化一句。
+- 测试适配：`test_ack_default.py` 改守「ack_min_chars 已删且列入 REMOVED 清单」；
+  `test_image_integration.py` 压缩/过滤默认值断言改查 `fr_consts`、入口闸门用例 monkeypatch 常量；
+  `test_injection.py` 通知 TTL 改 monkeypatch `fr_consts.PARSE_NOTICE_TTL`；
+  `test_v1111_ready_overview.py` 空概要失败用例改走异步路径；
+  `test_file_reader.py` 概要 2b 组改为先驱动后台任务再断言（不再有同步开关）。
+- 新增 `tests/test_v2000_config_simplify.py` 7 项：删/隐/留字段集合、隐藏字段可覆盖 + 删键被忽略 + 安全默认不变、
+  常量值对照、运行时用常量、schema 42 可见全中文 + 39 隐藏(+config_version)、
+  旧 config 启动单行警告（点名旧键、不刷群）、热重载警告与干净配置不告警。
+- README 配置表增「v2.0.0 配置简化」说明、移除已删行、隐藏行标 🔒、图片压缩段/FQA 改为常量口径。
+- 测试：全量 `pytest tests/` 见下；直跑 `test_file_reader.py` 全绿；门禁见交付汇总。
+
+**提交前整改（2026-12-26，插件中心自查）**：
+
+- 自查 `check_submission.py` 报 `[FAIL] 关闭 TLS 证书校验`（命中 `ssl.CERT_NONE`）。按插件中心规则移除两个「关闭 TLS 校验」开关：
+  `reader.insecure_download` 与 `napcat.verify_ssl`。下载路径恒用系统 CA 或 `download_ca_bundle` 自定义 CA（校验恒开启）；
+  NapCat HTTPS 恒用 `ssl.create_default_context()` 校验证书与主机名，自签证书需让系统信任。
+- 配置分类随之更新：隐藏保留 39→**37**（reader 32→31，napcat 3→2），删除 26→**28**（新增 `reader.insecure_download`、
+  `napcat.verify_ssl`，旧配置残留同样进中文警告清单）；可见仍为 42。
+- `_manifest.json`：`description` 精简重写；`host_application.max_version` 1.4.99→**1.5.99**、`sdk.max_version` 2.23.99→**2.24.99**
+  （对应官方最新 MaiBot v1.5.0 / SDK 2.24.0 所在线）；`README.md` 重写为精简版（简介/特性/原理/安装/配置/类型/使用/存储/安全/排障/开发）。
+- 测试：`tests/smoke_test.py` 去掉 insecure/verify_ssl 告警断言；`tests/test_v2000_config_simplify.py` 同步 37 隐藏 + 28 删除集合与 schema 断言。
+
+## v1.13.0（2026-12-25）会话文件库持久化——重启后文件仍可读
+
+**背景**：此前会话文件库纯内存（`SessionStore._sessions` 不落盘），进程重启/插件重载即全部清空，
+保留期调多长都与此无关。用户裁决采用 **A 全量持久化（含向量）**，其余四项按推荐：全量落盘 + 预算装载、
+磁盘 256MB + LRU 淘汰、维度不一致丢旧向量并后台重算、启动同步加载（详见 `docs/decisions-persist-restart.md`）。
+
+**配置**（新增 `[reader].persist_disk_budget_mb`，默认 `256`，`0` = 不限）：
+
+- 落盘总上限（MB）。超限时按最久未使用（LRU）**淘汰整个会话**的落盘数据，同时把该会话移出内存与重发缓存；
+  受保护会话（当前正在写入的、处理中的）不参与淘汰；淘汰后仍放不下（如受保护会话已占满）则放弃本次落盘、内存照常可用。
+
+**行为**：
+
+- **落盘内容**：每个会话一个 JSON（`<data_dir>/file_reader/persist/<sha1(sid\x1fcid)>.json`，原子写），
+  含每个文件的 chunks、向量（float32 小端 base64）、source_chars、chunk_overlap、upload_time、last_used、
+  rounds、summary、is_audio/is_video/is_image、sha256；`fr_persist.py` 单独承载编解码与校验
+  （向量字节数与块数×维度不符、声明维度但无向量字节、版本不符等情况一律拒绝该条目/文件，不静默恢复半截数据）。
+- **落盘时机**：入库成功（含 `embed_mode=auto` 降级/`off` 的纯词法条目）、补向量成功、概要生成完成、
+  被注入后的滑动续期/轮次变化（后台合并回写）、过期清理后重写、`/clear_file` 删除、磁盘超限淘汰删除。
+- **启动恢复（同步）**：`on_load` 时扫 persist 目录 → 按当前保留期三条判定过滤过期条目（过期条目重写掉/删盘）
+  → 按 `last_used` 从新到旧、在 `data_budget_mb` 内存预算内装入，装不下留盘不装
+  → 重建 BM25 / 向量矩阵与 `_hash_index` 重发缓存（重启后重发同一文件仍秒回、不重新 embedding）。
+- **嵌入模型变更**：加载时无法得知当前模型维度，校验放在**首次查询拿到查询向量时**——库内 `vector_dim`
+  （0=无向量、正数=统一维度、-1=混合维度）与查询向量维度不一致即判定换模型：`drop_all_vectors()` 丢弃旧向量、
+  本轮退回纯词法，后台把会话落盘为纯词法状态并逐文件写重试包排入重算队列（复用补向量机制），
+  重算成功后落盘保留新向量。同维度不同模型的语义漂移不可检测（已知限制，已记录）。
+- **清理联动**：`/clear_file` 与该会话的落盘文件同步删除；后台清理剔除过期文件后重写该会话落盘，
+  会话清空则删盘，避免过期文件重启后复活。
+- `/file_status` 新增一行：「持久化落盘: 会话 N 个 / X MB / 上限 256MB（重启后据此恢复）」。
+- 升级注意：存量实例 `config.toml` 不含新键 `persist_disk_budget_mb`，需 WebUI 保存一次或删掉重新生成；
+  旧配置下插件按代码默认 256MB 生效（配置对象补默认值），但显式想改要在 config.toml 里能看到该键。
+
+**测试**：新增 `tests/test_v1130_persistence.py` 7 项（编解码与非法数据拒绝、重启恢复+重发缓存、
+过期条目装载剔除并重写盘、内存预算由新到旧装入、磁盘上限 LRU 淘汰、维度变化丢旧向量+后台重算、
+清文件/过期清理联动删盘）。变异验证 2 处：① 关闭内存预算装载过滤 → 预算测试转红；② 关闭向量维度校验 → 换模型测试转红。
+`test_file_reader.py` 直跑脚本在 3 处 `on_load` 后清理内存态（库/重发缓存/落盘索引），避免上次运行的落盘文件恢复进来导致断言串味。
+全量 `pytest tests/` 617 passed；门禁 PASS 3 / SKIP 0 / FAIL 0。
+
+## v1.12.1（2026-12-25）放宽文件保留期默认值（24h 滑动续期 / 500 轮 / 不限绝对寿命）
+
+**背景**：文件入库后「能读多久」受三道闸门共同约束（任一满足即清理）：空闲过期 `file_retention_time`、
+轮数耗尽 `file_max_rounds`（只给实际被注入的文件计轮）、绝对寿命 `file_absolute_ttl`。
+原默认 60 分钟 / 20 轮 / 720 分钟对长对话或隔天追问偏短，经常轮到一半文件就没了。
+用户选定「整天常驻」档，内存预算保持 192MB 不动。
+
+| 配置项 | 旧默认 | 新默认 |
+|---|---|---|
+| `reader.file_retention_time` | 60 分钟 | **1440 分钟（24 小时）** |
+| `reader.file_max_rounds` | 20 | **500** |
+| `reader.file_absolute_ttl` | 720 分钟（12 小时） | **0（不限制绝对寿命）** |
+
+- 语义不变：三者仍是「或」关系；滑动续期仍只在被注入时续；`file_absolute_ttl=0` 原本就表示不限，
+  本版只是把默认值改成它，**没有新增「0=不限」之类的新语义**（`file_retention_time` / `file_max_rounds`
+  写 0 仍会让文件立即过期）。
+- `data_budget_mb` 保持 192MB：留得越久攒的文件越多，预算满仍拒绝新文件、不淘汰旧文件；
+  需要更长保留且大文件多时自行调大。
+- 仅影响新装或重新生成 `config.toml` 的实例；**存量实例 config.toml 里的旧值不会自动跟随**，
+  需要手改或删掉重新生成。
+- 文件库仍为纯内存，进程重启/插件重载即清空，与保留期长短无关。
+- 测试：新增 `tests/test_v1121_retention_defaults.py`（默认值与版本同步断言 + 默认配置下过期行为：
+  30 天前上传但刚被用过不被清、24 小时未用被清）。
+
+## v1.12.0（2026-12-25）向量模型不再强制依赖（embed_mode + 失败自动降级 + 后台补向量）
+
+**背景**：v1.11.5 之前入库对 `llm.embed` 是硬依赖——`VectorStore.add_chunks()` 必调向量模型，
+失败就抛 `EmbeddingFailed`，文件进重试包等最多 1 小时，期间哪怕 BM25 词法索引根本不需要
+向量模型，文件也完全不可检索；宿主没有可用 embedding 模型时更是所有文件都读不进来。
+（检索侧 v1.3.0 起本来就有降级：向量失败→纯词法；词法停用→纯向量。）
+
+**配置**（新增 `[reader].embed_mode`，默认 `auto`）：
+
+| 值 | 行为 |
+|---|---|
+| `auto`（默认） | 正常调用 `llm.embed`；**入库失败时立刻以纯词法条目入库**（文件立即可被关键词检索），同时保留磁盘重试包由后台补向量；补向量成功后按内容指纹替换为向量条目（继承旧条目的概要/留存期/轮次），检索升级回向量+词法 |
+| `off` | 永不调用 `llm.embed`：入库直接建纯词法条目，检索跳过查询 embedding（省掉 BLOCKING hook 最长 8s 等待），不写重试包、不进重试队列。适合宿主没有 embedding 模型、或想省掉向量调用开销的部署 |
+
+写错的值按 `auto` 处理。存量实例的 `config.toml` 不会自动出现新键（不升 `config_version`
+这些键不会出现）——旧实例按 `auto` 行为不变；要用纯词法模式需在 WebUI 保存一次或删掉重新生成。
+
+**行为细节**：
+
+- **降级入库与补向量**：入库 embed 失败→先 `add_chunks(use_embedding=False)` 提交纯词法条目，
+  再写重试包入队（条目带 `degraded=True`，回执文案不变、仍受 `silent_errors` 控制）。
+  后台重试成功→`add_chunks(require_digest=sha256)` 替换同名条目为带向量版本。
+  补向量重试耗尽 / 数据预算不足 / 重试包丢失：**纯词法版本保留不删**（回执改为说明
+  「已保留关键词检索版本，可直接提问」，不再谎称「仍未入库」）。
+- **防覆盖**：补向量回填只在库内同名条目仍是这份内容（`sha256` 一致）时才提交；
+  用户之后重发了同名新版文件时旧重试包直接放弃（`EntrySuperseded`），不会把新文件盖回旧内容。
+- **给模型的提示（D5）**：检索走关键词模式（`mode="lexical"`）时，注入文本与 `search_file`
+  返回末尾追加一句「当前为关键词匹配检索，未做语义检索……」。群回执文案不因此改变；
+  `/file_status` 新增/调整：「嵌入模型」在 `off` 下显示「已关闭（embed_mode=off，纯词法模式）」、
+  「检索模式」显示「纯词法(BM25，embed_mode=off 不调用向量模型)」、存在无向量文件时多一行
+  「纯词法文件: N 个」、待重试项标注「补向量」。
+- **无命中的语义（D7）**：纯词法模式下（`embed_mode=off`，或 `auto` 下查询 embedding 失败但词法
+  索引在工作）查不到→ `mode="lexical"`、**不注入**；`unavailable` + 概要兜底只留给「向量不可用
+  且 BM25 停用」的两路全挂。这保持了 v1.3.0「无命中不注入」的决策，不让纯词法常态触发概要兜底。
+- **验收线（D6）**：≤ `direct_inject_max_chars` 的小文件仍走全文直注，不经检索、不受影响；
+  大文件的语义改写/概括类问法在纯词法下命中率下降——已确认接受，不给词法索引另加补丁。
+- **实现**：`VectorStore.add_file/add_chunks` 新增 `use_embedding` / `digest` / `require_digest`；
+  `FileEntry` 新增 `sha256` 与 `has_vectors`；`VectorStore.lexical_active` 供「两路全挂」判定；
+  重试循环体抽成 `_process_due_retries()` 便于单测直接驱动。
+
+**测试**：新增 `tests/test_v1120_optional_embedding.py`（8 项：off 模式不调 embed + 纯词法检索、
+关键词模式注入说明 + 无命中不兜底、降级入库/补向量升级/概要继承、重试耗尽保留词法版本、
+不覆盖同名新版、auto 下查询失败无命中、工具返回说明、`/file_status`）。
+变异验证两处：① D7 判定回退旧逻辑 → 2 项转红；② 去掉同名指纹校验 → 覆盖测试转红。
+全量 `pytest tests/` 608 passed，根目录 `test_file_reader.py` 全绿。
 
 ## v1.11.5（2026-11-29）无扩展名纯文本嗅探 + 超上限改为截断并说明
 

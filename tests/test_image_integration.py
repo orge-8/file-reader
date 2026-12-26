@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 import fr_image as fi
+import fr_consts
 from file_parser import describe_supported_types
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
@@ -252,10 +253,13 @@ def test_direct_image_still_oversize_after_floor_gives_accurate_reason(tmp_path)
         asyncio.run(plugin.on_unload())
 
 
-def test_direct_image_over_entry_gate_rejected(tmp_path):
-    """超**压缩入口上限**：不解码直接拒（防解压炸弹：大图解码动辄上 GB）。"""
+def test_direct_image_over_entry_gate_rejected(tmp_path, monkeypatch):
+    """超**压缩入口上限**：不解码直接拒（防解压炸弹：大图解码动辄上 GB）。
+
+    v2.0.0：compress_max_input_mb 收敛为 fr_consts 常量（默认 20MB），测试里 monkeypatch 常量。
+    """
     plugin, mod = _new_plugin("imgbomb")
-    plugin.config.image.compress_max_input_mb = 0.01  # 10KB
+    monkeypatch.setattr(fr_consts, "COMPRESS_MAX_INPUT_MB", 0.01)  # 10KB
     p = tmp_path / "huge.png"
     p.write_bytes(png(w=200, h=200, pad=100_000))
     calls = _stub_generate(plugin)
@@ -264,7 +268,6 @@ def test_direct_image_over_entry_gate_rejected(tmp_path):
             asyncio.run(plugin._parse_to_text(str(p), "huge.png", []))
         msg = str(ei.value)
         assert "压缩入口上限" in msg, f"应指出是入口闸门: {msg}"
-        assert "compress_max_input_mb" in msg, f"应给出配置键: {msg}"
         assert not calls
     finally:
         asyncio.run(plugin.on_unload())
@@ -576,29 +579,30 @@ def test_image_config_defaults_are_sane():
         assert 0.1 <= cfg.max_image_mb <= 10, f"单张大小不合理: {cfg.max_image_mb}"
         assert cfg.max_media_total_mb >= cfg.max_image_mb, "媒体总量上限应不小于单张上限"
         assert 0 <= cfg.daily_budget <= 200, f"日预算不合理: {cfg.daily_budget}"
-        assert 1 <= cfg.concurrency <= 4, f"并发不合理: {cfg.concurrency}"
-        assert cfg.min_pixels >= 32, "最小边长太小会让图标混进来"
-        assert cfg.min_bytes >= 1024, "最小字节太小会让无信息量的图混进来"
+        # v2.0.0：并发/过滤/压缩调优已从配置收敛到 fr_consts（固定默认，护栏仍守）
+        assert 1 <= fr_consts.IMAGE_CONCURRENCY <= 4, f"并发不合理: {fr_consts.IMAGE_CONCURRENCY}"
+        assert fr_consts.IMAGE_MIN_PIXELS >= 32, "最小边长太小会让图标混进来"
+        assert fr_consts.IMAGE_MIN_BYTES >= 1024, "最小字节太小会让无信息量的图混进来"
         assert cfg.request_timeout >= 10
-        # ── 压缩默认值（v1.10.0）──
+        # ── 压缩默认值（v1.10.0；v2.0.0 起参数固定为常量，总开关仍可配）──
         assert cfg.compress_enabled is True, "压缩应默认开启（超限图才救得回来）"
-        assert 512 <= cfg.compress_max_edge <= 4096, f"压缩长边不合理: {cfg.compress_max_edge}"
-        assert cfg.compress_max_edge <= 2048, (
+        assert 512 <= fr_consts.COMPRESS_MAX_EDGE <= 4096, f"压缩长边不合理: {fr_consts.COMPRESS_MAX_EDGE}"
+        assert fr_consts.COMPRESS_MAX_EDGE <= 2048, (
             "长边超过 2048 就与 provider 自己的缩放上限脱节，等于白传字节"
         )
-        assert 50 <= cfg.compress_quality <= 95, f"起始质量不合理: {cfg.compress_quality}"
-        assert cfg.compress_quality_floor <= cfg.compress_quality, (
+        assert 50 <= fr_consts.COMPRESS_QUALITY <= 95, f"起始质量不合理: {fr_consts.COMPRESS_QUALITY}"
+        assert fr_consts.COMPRESS_QUALITY_FLOOR <= fr_consts.COMPRESS_QUALITY, (
             "质量地板高于起始质量会让阶梯第一档就撞地板（越压越大）"
         )
-        assert 40 <= cfg.compress_quality_floor <= 90, f"质量地板不合理: {cfg.compress_quality_floor}"
-        assert 0 <= cfg.compress_max_retries <= 3, f"重试次数超上限（耗时翻倍）: {cfg.compress_max_retries}"
-        assert cfg.compress_max_input_mb >= cfg.max_image_mb, (
+        assert 40 <= fr_consts.COMPRESS_QUALITY_FLOOR <= 90, f"质量地板不合理: {fr_consts.COMPRESS_QUALITY_FLOOR}"
+        assert 0 <= fr_consts.COMPRESS_MAX_RETRIES <= 3, f"重试次数超上限（耗时翻倍）: {fr_consts.COMPRESS_MAX_RETRIES}"
+        assert fr_consts.COMPRESS_MAX_INPUT_MB >= cfg.max_image_mb, (
             "入口闸门必须不小于压缩目标，否则目标区间内的图根本进不来"
         )
-        assert cfg.compress_max_input_mb <= 20, (
+        assert fr_consts.COMPRESS_MAX_INPUT_MB <= 20, (
             "入口上限超过 20MB 是死代码：reader.max_file_size 与 MediaCollector 都是 20MB"
         )
-        assert cfg.compress_max_pixels >= 20_000_000, "像素上限太小会拒掉正常手机原图"
-        assert cfg.compress_format in ("webp", "jpeg", "auto")
+        assert fr_consts.COMPRESS_MAX_PIXELS >= 20_000_000, "像素上限太小会拒掉正常手机原图"
+        assert fr_consts.COMPRESS_FORMAT == "webp"
     finally:
         asyncio.run(plugin.on_unload())

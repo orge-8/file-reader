@@ -59,6 +59,8 @@ import fr_audio  # noqa: E402  （v1.5.0 音频理解；模块引用而非 from-
 import fr_video  # noqa: E402  （v1.8.0 视频理解；同上）
 import fr_image  # noqa: E402  （v1.10.0 内嵌图片视觉通道；同上）
 import fr_image_compress  # noqa: E402  （v1.10.0 送模型前压缩；同上）
+import fr_persist  # noqa: E402  （v1.13.0 会话库持久化编解码；同上）
+import fr_consts  # noqa: E402  （v2.0.0 配置简化：33 个调优/废弃项收敛为固定常量）
 from file_parser import (  # noqa: E402
     DEFAULT_MAX_TEXT_CHARS,
     DEFAULT_MAX_UNCOMPRESSED_MB,
@@ -77,7 +79,13 @@ from file_parser import (  # noqa: E402
 )
 from lexical_index import apply_relevance_gate, rrf_fuse  # noqa: E402
 import lexical_index  # noqa: E402  # v1.10.0：分词模式与 jieba 预热需要模块级访问
-from vector_store import EmbeddingFailed, MemoryBudgetExceeded, SessionStore  # noqa: E402
+from vector_store import (  # noqa: E402
+    EmbeddingFailed,
+    EntrySuperseded,
+    MemoryBudgetExceeded,
+    SessionStore,
+    entry_heap_bytes,
+)
 
 # v1.1.0：降级文本解析正则提到模块级预编译（每次 hook 现编译是无谓开销）
 _RE_HINT_URL = re.compile(r"链接[:：]\s*(https?://\S+)")
@@ -371,7 +379,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.11.5", description="配置版本（v1.11.5：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。补无扩展名纯文本嗅探（UTF-8/GBK）、超 parsed_text_max_chars 改为截断并明说。v1.11.4：仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。补 RAR/7z/bzip2/xz 魔数辨识给准确原因、失败通知补事实澄清并留投递日志。v1.11.3：仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复占位名「附件」互相覆盖丢内容、扫描件 PDF 渲染前按图片上限截断并如实报告页数。v1.11.2：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：无新增配置键，仅版本标记与 manifest 同步——tests/test_video_message.py::test_config_defaults_v191 强制两者相等。修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group（群聊是否向 Planner 公告已读入文件，默认 false）与 [reader].notify_when_ready（私聊入库完成唤醒 Planner，默认 true），均带默认值；存量 config.toml 不含新键，需在 WebUI 保存一次或删除后重新生成。v1.10.0：新增 [image] 整节 21 项——其中 8 项为送模型前压缩（compress_*）——与 [reader].tokenizer；图片识别、会话隔离、zip 单层、二进制防护同属一版。v1.9.1 补 [snowluma].msg_backtrack_api（QQ 视频消息回溯）。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="2.0.0", description="配置版本（v2.0.0：配置简化——删掉 26 个纯调优/废弃键（值固定到 fr_consts.py 常量），39 个冷门键改为隐藏保留（config.toml 手写仍可覆盖），可见 42 项全部配中文显示名；旧 config.toml 里残留的已删键会被忽略并在启动/热重载日志打一行中文警告。v1.13.0：新增 [reader].persist_disk_budget_mb（默认 256MB，0=不限）与会话库持久化——重启后文件仍可读（落盘 chunks+向量+元数据，启动时按保留期过滤与内存预算从最近使用开始装入，磁盘超限按 LRU 淘汰会话；向量维度与当前模型不一致时丢旧向量并后台重算）；存量 config.toml 不含新键需 WebUI 保存一次或删掉重新生成。v1.12.1：保留期默认值放宽——file_retention_time 60→1440（24 小时）、file_max_rounds 20→500、file_absolute_ttl 720→0（不限绝对寿命），data_budget_mb 保持 192；存量 config.toml 里的旧值不会自动跟随。v1.12.0：新增 [reader].embed_mode（auto/off，默认 auto），控制是否依赖向量模型；存量 config.toml 不含新键，旧实例按 auto 行为不变，需要纯词法模式时在 WebUI 保存一次或删除后重新生成。tests/test_video_message.py::test_config_defaults_v191 强制与 manifest 同步。v1.11.5：无新增配置键，仅版本标记与 manifest 同步。补无扩展名纯文本嗅探（UTF-8/GBK）、超 parsed_text_max_chars 改为截断并明说。v1.11.4：补 RAR/7z/bzip2/xz 魔数辨识给准确原因、失败通知补事实澄清并留投递日志。v1.11.3：修复占位名「附件」互相覆盖丢内容、扫描件 PDF 渲染前按图片上限截断并如实报告页数。v1.11.2：修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group 与 [reader].notify_when_ready。v1.10.0：新增 [image] 整节与 [reader].tokenizer。v1.9.1 补 [snowluma].msg_backtrack_api。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -386,18 +394,22 @@ class ReaderConfig(PluginConfigBase):
     pending_file_limit: int = Field(default=3, description="文件处理队列总上限（含活跃任务，v1.6.0）。队列满时拒绝新文件并保留已有文件，避免无界排队")
     data_budget_mb: int = Field(default=192, description="插件全部会话的近似数据预算（MB，v1.6.0）：chunks + 向量 + 矩阵 + BM25；超限拒绝新文件。该值不包含 Python/MaiBot 基础运行内存")
     retry_disk_budget_mb: int = Field(default=128, description="embedding 失败重试包与临时文件总磁盘上限（MB，v1.6.0）；超限拒绝新重试并提示重发")
+    persist_disk_budget_mb: int = Field(
+        default=256,
+        description=(
+            "会话文件库持久化落盘总上限（MB，v1.13.0）：重启后文件仍可读靠这些落盘文件（chunks+向量+元数据）。"
+            "超限时按最久未使用（LRU）淘汰整个会话的落盘数据（同时移出内存，保留期逻辑照常）；0 = 不限制"
+        ),
+    )
     max_uncompressed_mb: int = Field(default=DEFAULT_MAX_UNCOMPRESSED_MB, description="GZ 解压后/ZIP 实际读取成员累计上限（MB，v1.6.0）。压缩炸弹或异常包超过即明确拒绝，不静默截断")
     parsed_text_max_chars: int = Field(default=DEFAULT_MAX_TEXT_CHARS, description="非 PDF 文档解析文本上限（字符数，v1.6.0）：v1.11.5 起超限改为截断并在正文末尾标注「其余内容没有读到」，不再整份拒绝。PDF 仍按 pdf_max_pages 截断并提示；0 = 不限制")
     chunk_size: int = Field(default=1024, description="分块大小（字符数）。v1.4.0 从 512 提到 1024：块数腰斩 ⇒ embedding 批次数腰斩（真机 1456 块 23 批 → 约 730 块 12 批），检索粒度变粗由 BM25 词法检索兜底")
     chunk_overlap: int = Field(default=128, description="分块重叠（字符数）。v1.4.0 从 100 调到 128（随 chunk_size 同比放大，保持约 12% 重叠）")
     pdf_max_pages: int = Field(default=DEFAULT_PDF_MAX_PAGES, description="PDF 最多解析页数（v1.4.0）：超过即截断并在日志/回执中提示；0 = 不限制。防超大 PDF 长时间占用解析线程")
-    chunk_merge_enabled: bool = Field(default=True, description="短碎片合并（v1.0.18 性能优化）：递归切分出的相邻短碎片合并到接近 chunk_size 再成块，块数降至约 1/3，入库向量化耗时同步下降；关闭则回退旧的逐碎片成块行为")
     retrieve_top_k: int = Field(default=6, description="检索返回的相关块数量")
-    retrieve_use_matrix: bool = Field(default=True, description="矩阵化检索（v1.0.18 性能优化）：缓存 L2 归一化向量矩阵，查询时一次点积算全库相似度（入库/清理/删文件自动置脏重建）；块数多时检索开销显著下降，结果与逐条余弦一致；异常自动回退旧路径")
-    file_retention_time: int = Field(default=60, description="文件有效时间（分钟，自**最后一次被注入**起算，v1.3.0 起为滑动续期）")
-    file_max_rounds: int = Field(default=20, description="文件最大参与轮数（v1.3.0：5→20；只给实际被注入的文件计轮）")
-    file_absolute_ttl: int = Field(default=720, description="文件绝对存活上限（分钟，自入库起算）：无论是否被问到，超过即清理，防文件永久驻留；0 = 不限制")
-    cleanup_interval: int = Field(default=5, description="后台清理间隔（分钟）：清理过期文件、回收空会话向量库、裁剪概要冷却表")
+    file_retention_time: int = Field(default=1440, description="文件有效时间（分钟，自**最后一次被注入**起算，v1.3.0 起为滑动续期；v1.12.1 默认 60→1440＝24 小时）")
+    file_max_rounds: int = Field(default=500, description="文件最大参与轮数（v1.3.0：5→20；v1.12.1 默认 20→500；只给实际被注入的文件计轮）")
+    file_absolute_ttl: int = Field(default=0, description="文件绝对存活上限（分钟，自入库起算）：超过即清理，防文件永久驻留；v1.12.1 默认 720→0＝不限制（只靠空闲续期与轮数回收，内存预算兜底）；0 = 不限制")
     enable_group: bool = Field(default=True, description="是否处理群聊文件")
     announce_in_group: bool = Field(
         default=False,
@@ -447,22 +459,23 @@ class ReaderConfig(PluginConfigBase):
     download_ca_bundle: str = Field(
         default="",
         description=(
-            "自定义 CA 证书路径（PEM）：运行机器有 TLS MITM 代理时，指向代理根证书即可**保持证书校验开启**，"
-            "比 insecure_download 安全得多，建议优先用这个"
+            "自定义 CA 证书路径（PEM）：运行机器有 TLS MITM 代理时，指向代理根证书即可**保持证书校验开启**"
+            "（v2.0.0 起 TLS 证书校验恒开启，不再提供跳过校验的开关）"
         ),
     )
-    insecure_download: bool = Field(
-        default=False,
-        description=(
-            "下载文件时跳过 SSL 证书校验（运行机器存在 TLS MITM 代理、报 CERTIFICATE_VERIFY_FAILED 时开启）。"
-            "优先改用 download_ca_bundle 指定代理根证书；开启后白名单域名之外仍是拒绝的，但对该域名的证书不再把关"
-        ),
-    )
-    injection_marker: str = Field(default="【文件检索】", description="注入文本的幂等标记")
     inject_memo_enabled: bool = Field(default=True, description="注入去重缓存（v1.0.18）：同一会话同一问题在 TTL 内直接复用上次注入文本（零 embedding、零检索），覆盖 hook 每次尝试重跑与 Planner/回复双触发；文件入库、清文件、会话清理时自动失效")
-    inject_memo_ttl: int = Field(default=90, description="注入去重缓存的存活秒数")
     silent_success: bool = Field(default=True, description="文件入库成功后保持静默（不发回执，日志仍记录）；关闭后每次入库都回复「已解析 N 块」")
     silent_errors: bool = Field(default=True, description="文件处理失败（不支持的类型/下载失败/超限/嵌入耗尽等）时保持静默（不发回执，日志仍记录，可用 /file_status 排查）；关闭后失败会回复 ⚠️ 提示")
+    embed_mode: str = Field(
+        default="auto",
+        description=(
+            "向量模型依赖模式（v1.12.0）：auto = 正常调用 llm.embed，入库失败时自动降级为纯词法入库"
+            "（文件立即可用，后台保留重试包补向量，成功后自动升级回向量+词法）；"
+            "off = 永不调用 llm.embed，文件直接按纯词法模式（BM25 关键词检索）入库与检索，"
+            "不写重试包、不白跑重试——宿主没有可用 embedding 模型、或想省掉向量调用开销时使用。"
+            "写错的值按 auto 处理；存量 config.toml 不含本键，旧实例需 WebUI 保存一次或删除后重新生成"
+        ),
+    )
     embed_retry_interval: float = Field(default=2.0, description="嵌入失败后台重试间隔（分钟）；入库时 embedding 超时会先在后台队列排队，定时重试")
     embed_max_retries: int = Field(default=30, description="后台重试最大次数（超过后放弃并提示重发文件；默认 30 次 × 2 分钟 ≈ 覆盖 1 小时拥塞）")
     embed_batch_size: int = Field(default=64, description="单次 llm.embed RPC 调用的最大文本条数；v1.0.18 配合分块合并把默认从 16 提到 64（合并后单批约 8K 字仍远低于 30s RPC 上限），批数下降进一步缩短入库耗时；若 host 限流可调回 16")
@@ -470,17 +483,9 @@ class ReaderConfig(PluginConfigBase):
     query_embed_timeout: float = Field(default=8.0, description="提问时查询 embedding 的超时秒数：仅单次调用、超时立即放弃并降级到概要兜底，不重试（避免拥塞期把用户卡在请求模型之前）；0 = 关闭超时（旧行为，最坏可卡 ~96s）")
     direct_inject_max_chars: int = Field(default=6000, description="全文直注阈值（解析后总字符数）：会话内所有文件全文合计不超过该值时，跳过 RAG 检索、直接把文件全文注入上下文（小文件无需检索即可全量可见，还省一次查询 embedding 调用）；设为 0 关闭该行为，始终走检索")
     summary_enabled: bool = Field(default=True, description="大文件 LLM 概要：全文超 direct_inject_max_chars 的文件在入库后用 llm.generate 生成一段概要，注入上下文时附在检索片段前，让 LLM 对大文件先有整体认识；生成失败静默降级（不影响检索）")
-    summary_source_chars: int = Field(default=12000, description="生成概要时截取的源文本长度（字符数）：从文件头、中、尾三段均匀取样拼接，控制摘要调用的 token 开销")
     summary_max_chars: int = Field(default=500, description="概要文本的最大长度（字符数）")
-    summary_await_on_inject: bool = Field(default=False, description="提问注入时是否同步等待概要生成（v1.0.17 旧行为）：概要缺失时同步调用 llm.generate 会把 BLOCKING hook 卡住数秒；默认 false = 缺失时立即用已有内容检索注入，概要在后台生成、下次提问自然带上")
-    summary_retry_interval: float = Field(default=600.0, description="概要生成失败后的冷却秒数：冷却期内不再尝试生成（避免每次提问都撞一次超时）；0 = 不冷却（每次注入都重试）")
     # ── v1.3.0 混合检索（向量 + BM25，RRF 融合） ──
     hybrid_retrieve_enabled: bool = Field(default=True, description="BM25 词法检索总开关（v1.3.0）：开启后检索走「向量 + 词法 RRF 融合」，对函数名/报错码/编号这类字面查询显著更准；体感变差可关闭退回纯向量，也可用 /file_bm25 off 运行期关闭")
-    hybrid_candidate_k: int = Field(default=20, description="每路（向量/词法）参与融合的候选数")
-    rrf_k: int = Field(default=60, description="RRF 融合常数（越大排名差异越平缓）")
-    lexical_max_tokens: int = Field(default=2000000, description="单会话词法索引 token 软上限（旧字段，保持兼容）；v1.6.0 实际生效值还会受 lexical_global_max_tokens 的剩余额度约束")
-    lexical_max_postings: int = Field(default=200000, description="单会话词法 posting 上限（v1.6.0）：超限停用该会话 BM25 并退回纯向量。posting 是内存主项，200k 是 4GB 真机的保守起点")
-    lexical_global_max_tokens: int = Field(default=400000, description="全部会话 BM25 token 总上限（v1.6.0）：新会话只使用剩余额度，避免多个大文件同时把词法索引堆到数百 MB；超限仅降级词法，不拒绝文件")
     retrieve_min_score: float = Field(default=0.15, description="向量相关度绝对下限：余弦低于此值的候选在融合前丢弃（只作用于有向量分的候选，纯词法命中不受影响）；0 = 关闭")
     retrieve_min_ratio: float = Field(default=0.5, description="融合后相对下限：低于 Top1 分数该比例的结果丢弃；0 = 关闭")
     query_rewrite_enabled: bool = Field(default=True, description="追问改写（v1.3.0）：「那第三章呢」这类指代/短问补回上一问再检索；纯规则实现，不调 LLM（BLOCKING hook 只有 11s 预算）")
@@ -494,8 +499,6 @@ class ReaderConfig(PluginConfigBase):
         ),
     )
     # ── v1.3.0 生命周期与回执 ──
-    ack_min_chars: int = Field(default=0, description="入库回执阈值（原文字符数，0 = 不发回执，默认关闭）：仅在超大文件确实需要露头时开启，达到该值（或处理耗时 ≥ 30s）会额外发一条「已读取《X》，共 N 段」。注意这条是插件直接发出的独立消息，会与人格化回复并列出现")
-    parse_notice_ttl: int = Field(default=600, description="解析失败通知的存活秒数（v1.3.0）：失败原因注入给模型（不发群消息），TTL 内只注入一次")
 
 
 class NapcatConfig(PluginConfigBase):
@@ -517,14 +520,6 @@ class NapcatConfig(PluginConfigBase):
     http_url: str = Field(default="http://127.0.0.1:3001", description="NapCat OneBot HTTP 服务地址")
     access_token: str = Field(default="", description="NapCat HTTP access_token（未设置则留空）")
     timeout: float = Field(default=15.0, description="HTTP 请求超时（秒）")
-    verify_ssl: bool = Field(
-        default=True,
-        description=(
-            "HTTPS 时校验证书与主机名（v1.2.1 起默认开启）。本地 http 地址不受影响；"
-            "自签证书请优先让系统信任该证书（或加入信任库），关闭此开关等于"
-            "允许中间人窃听/篡改与 NapCat 的全部通信（含 access_token），需自担风险"
-        ),
-    )
     cache_dir: str = Field(
         default="",
         description="可选：NapCat 文件缓存目录，get_file 失败时按文件名+大小在此目录搜索",
@@ -735,10 +730,6 @@ class ImageConfig(PluginConfigBase):
             "超限的部分跳过但正文照常入库，次日自动恢复；0 = 不限制"
         ),
     )
-    concurrency: int = Field(
-        default=2,
-        description="并发识别路数（默认 2，与 embed_concurrency 同口径）：瞬时 8 路 VLM 容易撞限流",
-    )
     max_output_tokens: int = Field(
         default=512,
         description="单张图片描述的最大输出 token 数（默认 512，约 200 汉字，足够覆盖图表要点与截图文字）",
@@ -754,65 +745,12 @@ class ImageConfig(PluginConfigBase):
             "超过按条截断并注明「其余未展示」。该额度独立于 direct_inject_max_chars 的正文额度"
         ),
     )
-    min_pixels: int = Field(
-        default=64,
-        description="最小边长（像素）：小于 64×64 的多是图标/项目符号/装饰线，送模型纯浪费钱",
-    )
-    min_bytes: int = Field(
-        default=4096,
-        description="最小字节数：压缩后不足 4KB 的图基本无信息量，直接跳过",
-    )
-    max_aspect: float = Field(
-        default=10.0,
-        description="最大宽高比：超过 10:1 的多是分隔线/横幅，跳过。0 = 不限制",
-    )
     # ── 送模型前压缩（D12-D21） ──
     compress_enabled: bool = Field(
         default=True,
         description=(
             "送模型前压缩：把长边压到上限、按逐步降质压到单张上限之内。关闭后退回"
             "「原图直送、超限即拒」的老行为"
-        ),
-    )
-    compress_max_edge: int = Field(
-        default=2048,
-        description=(
-            "压缩长边上限（像素）：对齐 OpenAI 高清模式的 2048 框，压到 2048 与模型端"
-            "自己压结果一致，但省传输字节。0 = 不缩放，只按字节降质"
-        ),
-    )
-    compress_quality: int = Field(
-        default=85,
-        description="压缩起始质量（1-100）：默认 85，文字截图在 q85 下肉眼无损",
-    )
-    compress_quality_floor: int = Field(
-        default=70,
-        description="质量地板（1-100）：降到这条线仍超单张上限就放弃并给出准确原因，不再压成马赛克",
-    )
-    compress_max_retries: int = Field(
-        default=2,
-        description="压缩重试次数（0-3）：连同首轮共 3 档，每档同时降尺寸与质量。超过 3 档耗时翻倍而收益趋零",
-    )
-    compress_max_input_mb: float = Field(
-        default=20.0,
-        description=(
-            "压缩入口上限（MB）：超过不尝试压缩、直接拒（防解压炸弹：声明 20000×20000 "
-            "的 PNG 一解码就要 1.6GB 内存）"
-        ),
-    )
-    compress_max_pixels: int = Field(
-        default=40000000,
-        description=(
-            "压缩入口像素上限（≈8000×5000，覆盖手机原图）：超过不解码直接拒，"
-            "防畸形图头部声明超大尺寸"
-        ),
-    )
-    compress_format: Literal["webp", "jpeg", "auto"] = Field(
-        default="webp",
-        description=(
-            "压缩编码格式：webp（默认，文档截图比 JPEG 小 40-58% 且画质更好）/ "
-            "jpeg（兼容优先，中转端点不认 webp 时改这里）/ "
-            "auto（webp 不可用时自动降 jpeg）"
         ),
     )
 
@@ -850,10 +788,65 @@ class FileReaderPlugin(MaiBotPlugin):
             logging.getLogger(__name__).exception("修正 WebUI 配置 Schema 失败，回退 SDK 原样输出")
             return schema
 
+    #: v2.0.0 配置简化：从模型移除、值固定到 `fr_consts` 的键（旧 config.toml 出现时只记一条中文警告）
+    _REMOVED_READER_KEYS: ClassVar[frozenset] = frozenset({
+        "injection_marker", "ack_min_chars", "summary_await_on_inject", "rrf_k", "hybrid_candidate_k",
+        "lexical_max_tokens", "lexical_max_postings", "lexical_global_max_tokens", "retrieve_use_matrix",
+        "chunk_merge_enabled", "summary_source_chars", "summary_retry_interval", "inject_memo_ttl",
+        "parse_notice_ttl", "cleanup_interval", "insecure_download",
+    })
+    _REMOVED_NAPCAT_KEYS: ClassVar[frozenset] = frozenset({"verify_ssl"})
+    _REMOVED_IMAGE_KEYS: ClassVar[frozenset] = frozenset({
+        "concurrency", "min_pixels", "min_bytes", "max_aspect", "compress_max_edge", "compress_quality",
+        "compress_quality_floor", "compress_max_retries", "compress_max_input_mb", "compress_max_pixels",
+        "compress_format",
+    })
+
+    @classmethod
+    def _find_removed_config_keys(cls, config_data: Any) -> list[str]:
+        """扫描原始配置 dict，列出已删配置键（如旧 config.toml 残留）→ ['reader.rrf_k', ...]。"""
+        found: list[str] = []
+        if not isinstance(config_data, dict):
+            return found
+        reader = config_data.get("reader")
+        if isinstance(reader, dict):
+            found.extend(f"reader.{k}" for k in reader if k in cls._REMOVED_READER_KEYS)
+        napcat = config_data.get("napcat")
+        if isinstance(napcat, dict):
+            found.extend(f"napcat.{k}" for k in napcat if k in cls._REMOVED_NAPCAT_KEYS)
+        image = config_data.get("image")
+        if isinstance(image, dict):
+            found.extend(f"image.{k}" for k in image if k in cls._REMOVED_IMAGE_KEYS)
+        return sorted(found)
+
+    def _log_removed_config_keys(self) -> None:
+        """把旧配置里已失效的键打一行中文警告（只写日志：不刷群、不进模型上下文）。"""
+        keys = getattr(self, "_removed_config_keys", []) or []
+        if not keys:
+            return
+        self.ctx.logger.warning(
+            "旧配置项已不再生效（v2.0.0 配置简化，以下键已改为固定默认值，可从 config.toml 删除）：%s",
+            "、".join(keys),
+        )
+
+    def set_plugin_config(self, config: dict[str, Any]) -> None:
+        """v2.0.0：SDK 注入/热更新配置时先记下旧配置里被删的键，on_load / on_config_update 打警告。"""
+        try:
+            self._removed_config_keys = self._find_removed_config_keys(config)
+        except Exception:  # noqa: BLE001
+            self._removed_config_keys = []
+        super().set_plugin_config(config)
+
     # ─── 生命周期 ────────────────────────────────────────────────
     async def on_load(self) -> None:
         """插件加载时初始化。"""
+        # v2.0.0：旧 config.toml 里被收敛删除的键 → 一行中文警告（不阻断加载）
+        if getattr(self, "_removed_config_keys", []):
+            self._log_removed_config_keys()
         self._store = SessionStore(Path(self.ctx.paths.data_dir) / "file_reader")
+        # v1.13.0：落盘会话索引 (session_id, conversation_id) -> {path, bytes, last_active_at}
+        self._persist_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        self._persist_pending: set[tuple[str, str]] = set()
         self._cleanup_task: Optional[asyncio.Task] = None
         # v1.6.0：准入与容量。队列任务在拿到活跃槽之前只持有路径/元数据或消息给出的
         # 原始字节；活跃槽 1 表示解析、embedding、索引构建串行，避免 3×20MB 峰值叠加。
@@ -926,7 +919,6 @@ class FileReaderPlugin(MaiBotPlugin):
         self._http_client_verify: Any = True
         # v1.1.0：NapCat urllib SSL 上下文缓存（create_default_context 是 ms 级 CPU 调用）
         self._napcat_ssl_ctx: Optional[ssl.SSLContext] = None
-        self._napcat_ssl_verify: bool = False
         # v1.3.0：检索诊断环形缓冲（每会话最近 20 条）——没有 recall@k 评测集时，
         # 这是唯一能回答「为什么没检索到」的可观测窗口
         self._retrieval_diag: deque = deque(maxlen=20)
@@ -984,6 +976,8 @@ class FileReaderPlugin(MaiBotPlugin):
             self.config.snowluma.group_file_url_api,
             self.config.snowluma.msg_backtrack_api or "关闭",
         )
+        # v1.13.0：重启恢复——同步读回落盘会话（保留期过滤 + 内存预算内从最近使用开始装）
+        self._load_persisted_sessions()
         await self._start_cleanup_loop()
         await self._start_retry_loop()
 
@@ -1032,12 +1026,16 @@ class FileReaderPlugin(MaiBotPlugin):
 
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         """配置热重载。"""
-        del scope, config_data, version
-        # v1.0.18 C5：热重载同步矩阵检索开关到已存在的会话库
-        use_matrix = bool(self.config.reader.retrieve_use_matrix)
+        del scope, version
+        # v2.0.0：旧配置里被收敛删除的键给一行中文警告（不刷群、不进模型上下文）
+        self._removed_config_keys = self._find_removed_config_keys(config_data)
+        if self._removed_config_keys:
+            self._log_removed_config_keys()
+        # v1.0.18 C5：热重载同步矩阵检索开关到已存在的会话库（v2.0.0 起矩阵/词法上限为固定常量）
+        use_matrix = bool(fr_consts.RETRIEVE_USE_MATRIX)
         for vs in self._store._sessions.values():
             vs.retrieve_use_matrix = use_matrix
-            vs._lexical.max_postings = max(0, int(self.config.reader.lexical_max_postings or 0))
+            vs._lexical.max_postings = max(0, int(fr_consts.LEXICAL_MAX_POSTINGS))
         # v1.6.0：PDF 页数上限与解析预算都是解析器模块级状态，热重载必须同步
         self._sync_parser_config()
         self.ctx.logger.info(
@@ -1146,6 +1144,10 @@ class FileReaderPlugin(MaiBotPlugin):
     # ─── 行为自检 ────────────────────────────────────────────────
     def _run_self_check(self) -> None:
         """拿固定样例喂进程内函数对象，验证行为而非读源码文本（runtime-gotchas）。"""
+        if self._embed_mode() == "off":
+            self.ctx.logger.warning(
+                "[自检] 向量模型已关闭（reader.embed_mode=off）——文件按纯词法模式入库与检索，不做语义匹配"
+            )
         try:
             c = RecursiveCharacterChunker(10, 2)
             out = c.chunk("一二三四五六七八九十十一十二十三十四")
@@ -1281,20 +1283,6 @@ class FileReaderPlugin(MaiBotPlugin):
                 risky.append("download_url_policy=off（URL 下载不做任何域名/IP 校验）")
             if bool(self.config.reader.download_allow_private_hosts):
                 risky.append("download_allow_private_hosts=true（允许下载目标指向内网/回环）")
-            if bool(self.config.reader.insecure_download):
-                risky.append(
-                    "insecure_download=true（关闭 TLS 证书校验；建议改用 download_ca_bundle 指定代理根证书）"
-                )
-            # v1.2.1（review 项）：verify_ssl=false 在 http 场景无影响，但配了 https
-            # 地址时等于把证书与主机名校验一起关掉（CERT_NONE）。默认值已翻转为
-            # true，但存量实例的 config.toml 不会跟随新默认值——靠这条启动告警兜住。
-            napcat_url = str(self.config.napcat.http_url or "").strip()
-            if napcat_url.lower().startswith("https") and not bool(self.config.napcat.verify_ssl):
-                risky.append(
-                    "napcat.verify_ssl=false 且 napcat.http_url 为 HTTPS 地址"
-                    "（证书与主机名校验全部关闭，与 NapCat 的通信可被中间人窃听/篡改；"
-                    "如因自签证书报错，应让系统信任该证书而不是关校验）"
-                )
             if policy == DOWNLOAD_POLICY_WHITELIST and not hosts:
                 self.ctx.logger.warning(
                     "[自检] 下载白名单为空且策略为 whitelist —— 所有 URL 来源的文件都会被拒绝下载"
@@ -1335,13 +1323,28 @@ class FileReaderPlugin(MaiBotPlugin):
             self.ctx.logger.error("[自检] PDF 引擎: FAIL (%s)", e)
 
     # ─── embedding 封装 ──────────────────────────────────────────
+    def _embed_mode(self) -> str:
+        """向量模型依赖模式（v1.12.0）：'off' = 纯词法模式，其余一律按 'auto'。"""
+        try:
+            raw = str(self.config.reader.embed_mode or "auto").strip().lower()
+        except Exception:  # noqa: BLE001
+            return "auto"
+        return "off" if raw == "off" else "auto"
+
+    def _vector_enabled(self) -> bool:
+        """是否允许调用 llm.embed（embed_mode=off 时全链路纯词法）。"""
+        return self._embed_mode() != "off"
+
     async def _embed(self, texts: list[str], *, query_mode: bool = False) -> Any:
         """调用 MaiBot llm.embed，带自动重试（指数退避），最终失败返回空（上层抛可读错误）。
 
         v1.0.18：拆批后多批并发（embed_concurrency，默认 2）+ 批大小提到 64；
         max_concurrent 一并透传给 host 侧调度。任一批失败仍整单返回 {}（防残缺向量）。
         query_mode=True 时走查询分层：单次调用 + wait_for 超时，不重试（拥塞期不卡用户）。
+        v1.12.0：embed_mode=off 时直接返回 {}，绝不发起 RPC（调用方本就跳过，这里兜底）。
         """
+        if not self._vector_enabled():
+            return {}
         batch_size = max(1, int(self.config.reader.embed_batch_size))
         if len(texts) <= batch_size:
             return await self._embed_once(texts, query_mode=query_mode)
@@ -2125,10 +2128,10 @@ class FileReaderPlugin(MaiBotPlugin):
             self.config.reader.chunk_size,
             self.config.reader.chunk_overlap,
             self.config.reader.retrieve_top_k,
-            chunk_merge=bool(self.config.reader.chunk_merge_enabled),
-            retrieve_use_matrix=bool(self.config.reader.retrieve_use_matrix),
-            lexical_max_tokens=int(self.config.reader.lexical_max_tokens or 0),
-            lexical_max_postings=int(self.config.reader.lexical_max_postings or 0),
+            chunk_merge=bool(fr_consts.CHUNK_MERGE_ENABLED),
+            retrieve_use_matrix=bool(fr_consts.RETRIEVE_USE_MATRIX),
+            lexical_max_tokens=int(fr_consts.LEXICAL_MAX_TOKENS),
+            lexical_max_postings=int(fr_consts.LEXICAL_MAX_POSTINGS),
         )
 
     def _reassert_vs(self, session_id: str, conversation_id: str, vs: Any) -> None:
@@ -2395,14 +2398,16 @@ class FileReaderPlugin(MaiBotPlugin):
             other_bytes = self._store.total_estimated_bytes(exclude=store_key)
             budget_mb = max(0, int(self.config.reader.data_budget_mb or 0))
             budget_bytes = budget_mb * 1024 * 1024 if budget_mb else None
-            global_lex = max(0, int(self.config.reader.lexical_global_max_tokens or 0))
-            per_lex = max(0, int(self.config.reader.lexical_max_tokens or 0))
+            global_lex = max(0, int(fr_consts.LEXICAL_GLOBAL_MAX_TOKENS))
+            per_lex = max(0, int(fr_consts.LEXICAL_MAX_TOKENS))
             if global_lex:
                 remaining_lex = max(0, global_lex - self._store.total_lexical_tokens(exclude=store_key))
                 lexical_budget = min(per_lex, remaining_lex) if per_lex else remaining_lex
                 lexical_budget = max(1, lexical_budget)  # 1 = 必然超限并停用，而不是“0 表示不限”
             else:
                 lexical_budget = per_lex
+            use_embedding = self._vector_enabled()
+            degraded_vector = False
             try:
                 entry = await vs.add_file(
                     name,
@@ -2415,6 +2420,8 @@ class FileReaderPlugin(MaiBotPlugin):
                     budget_bytes=budget_bytes,
                     other_bytes=other_bytes,
                     lexical_token_budget=lexical_budget,
+                    use_embedding=use_embedding,
+                    digest=digest,
                 )
             except MemoryBudgetExceeded as e:
                 self._load_metrics["rejected_memory"] += 1
@@ -2428,6 +2435,51 @@ class FileReaderPlugin(MaiBotPlugin):
                 self._log_file_timing(name, size_mb, t_fetch, t_parse, timing, 0)
                 return
             except EmbeddingFailed as e:
+                # v1.12.0（D3）：向量化失败不再让文件等 1 小时才可用——先以纯词法条目入库，
+                # 文件立刻可被关键词检索到；再写重试包由后台补向量，成功后按内容指纹替换。
+                try:
+                    entry = await vs.add_chunks(
+                        name,
+                        e.chunks,
+                        source_chars=e.source_chars,
+                        is_audio=e.is_audio,
+                        is_video=getattr(e, "is_video", False),
+                        is_image=getattr(e, "is_image", False),
+                        budget_bytes=budget_bytes,
+                        other_bytes=other_bytes,
+                        lexical_token_budget=lexical_budget,
+                        use_embedding=False,
+                        digest=digest,
+                    )
+                except MemoryBudgetExceeded as mem_err:
+                    self._load_metrics["rejected_memory"] += 1
+                    await self._reply_error(
+                        stream_id,
+                        f"⚠️ 文件「{name}」未入库：{mem_err}。已保留现有文件，请先 /clear_file 或稍后再试。",
+                        reason="memory_full",
+                        session_id=session_id,
+                        file_name=name,
+                    )
+                    self._log_file_timing(name, size_mb, t_fetch, t_parse, timing, 0)
+                    return
+                except Exception as lex_err:  # noqa: BLE001
+                    self.ctx.logger.error("文件 %s 降级纯词法入库失败: %s", name, lex_err)
+                    await self._reply_error(
+                        stream_id,
+                        f"⚠️ 文件「{name}」未能入库：{type(lex_err).__name__}",
+                        reason="lexical_commit_failed",
+                        session_id=session_id,
+                        file_name=name,
+                    )
+                    self._log_file_timing(name, size_mb, t_fetch, t_parse, timing, 0)
+                    return
+                degraded_vector = True
+                self.ctx.logger.warning(
+                    "文件 %s 向量化失败（%s），已按纯词法模式降级入库：%d 块；后台继续补向量",
+                    name,
+                    e,
+                    len(entry.chunks),
+                )
                 try:
                     bundle_path, bundle_bytes = await asyncio.to_thread(
                         self._persist_retry_bundle,
@@ -2440,37 +2492,31 @@ class FileReaderPlugin(MaiBotPlugin):
                         is_image=getattr(e, "is_image", False),
                     )
                 except RuntimeError as budget_err:
-                    self.ctx.logger.error("文件 %s 重试包落盘失败: %s", name, budget_err)
-                    await self._reply_error(
-                        stream_id,
-                        f"⚠️ 文件「{name}」向量化失败，且重试磁盘预算不足；请稍后重新发送文件。",
-                        reason="retry_disk_full",
-                        session_id=session_id,
-                        file_name=name,
+                    # 重试包落盘失败不再等于「文件作废」：纯词法版本已入库，只是不再后台补向量
+                    self.ctx.logger.warning(
+                        "文件 %s 重试包落盘失败（%s），保留纯词法版本、不再后台补向量", name, budget_err
                     )
-                    return
-                await self._enqueue_embed_retry(
-                    session_id,
-                    conversation_id,
-                    stream_id,
-                    name,
-                    bundle_path,
-                    bundle_bytes,
-                    digest=digest,
-                )
-                # 分块已在重试包中，原始临时文件立刻释放；finally 不再需要保留它。
-                if tmp_path:
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-                    tmp_path = None
-                    self._retry_disk_bytes = max(0, self._retry_disk_bytes - temp_bytes)
-                    temp_bytes = 0
+                else:
+                    await self._enqueue_embed_retry(
+                        session_id,
+                        conversation_id,
+                        stream_id,
+                        name,
+                        bundle_path,
+                        bundle_bytes,
+                        digest=digest,
+                        degraded=True,
+                    )
+                    # 分块已在重试包中，原始临时文件立刻释放；finally 不再需要保留它。
+                    if tmp_path:
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                        tmp_path = None
+                        self._retry_disk_bytes = max(0, self._retry_disk_bytes - temp_bytes)
+                        temp_bytes = 0
                 queued_for_retry = False
-                self.ctx.logger.warning("文件 %s 入库失败（embedding），已保存分块重试包: %s", name, e)
-                self._log_file_timing(name, size_mb, t_fetch, t_parse, timing, 0)
-                return
             self.ctx.logger.info(
                 "已入库文件 %s：%d 块（session=%s）",
                 name,
@@ -2484,6 +2530,8 @@ class FileReaderPlugin(MaiBotPlugin):
             self._log_file_timing(name, size_mb, t_fetch, t_parse, timing, len(entry.chunks))
             # v1.3.8：入库成功后确认该向量库仍挂在 store 上（极端情况下被回收/替换则挂回）
             self._reassert_vs(session_id, conversation_id, vs)
+            # v1.13.0：入库成功即落盘（含纯词法/降级条目），重启后文件仍可读
+            await self._persist_session_async(session_id, conversation_id)
             # v1.0.17：大文件后台预热概要（不阻塞回执；注入时 _ensure_summary 也会懒生成，这里只是让首次提问即命中）
             # v1.0.18 C4：改走 _ensure_summary_async（in-flight 去重 + 失败冷却），注入触发时不会重复起任务
             # v1.0.18 C1：阈值判定用 entry.total_chars()（原文长度），overlap 合并会让 join(chunks) 膨胀
@@ -2504,23 +2552,14 @@ class FileReaderPlugin(MaiBotPlugin):
             await self._notify_ready(
                 session_id, stream_id, name, len(entry.chunks), time.time() - started_at
             )
-            # v1.3.7：默认关闭（ack_min_chars=0）。这条是插件直发的独立消息，会与人格化回复
-            # 并列出现在聊天里（真机 22:10 日志：先是「已读取《VoidMeleeAura.cs》，共 60 段」，
-            # 随后才是模型自己的答复），对人格驱动场景是纯噪音。保留为可选开关，
-            # 且耗时兜底从 10s 提到 30s——10s 太容易触发（21KB 的 .cs 因 60 次 embedding 就超了）。
-            try:
-                ack_min = int(self.config.reader.ack_min_chars or 0)
-            except (TypeError, ValueError):
-                ack_min = 0
-            elapsed = time.time() - started_at
+            # v2.0.0：原 ack_min_chars（入库直发回执阈值）已收敛为固定 0（旧默认即关闭，纯噪音）
             # v1.4.0：解析提示（如 PDF 截断页数）随回执一起说清楚，不能只躺在日志里
             note_suffix = ("\n" + "；".join(parse_notes)) if parse_notes else ""
-            if ack_min > 0 and stream_id and (entry.total_chars() >= ack_min or elapsed >= 30.0):
-                await self._reply(stream_id, f"已读取《{name}》，共 {len(entry.chunks)} 段{note_suffix}")
             if not self.config.reader.silent_success:
+                vec_desc = "并向量化" if (use_embedding and not degraded_vector) else "（关键词检索模式，未调用向量模型）"
                 await self._reply(
                     stream_id,
-                    f"📄 已解析「{name}」，切成 {len(entry.chunks)} 块并向量化。现在可以直接问我文件内容了。"
+                    f"📄 已解析「{name}」，切成 {len(entry.chunks)} 块{vec_desc}。现在可以直接问我文件内容了。"
                     f"{note_suffix}",
                 )
         except _DownloadTooLargeError as e:
@@ -2806,12 +2845,12 @@ class FileReaderPlugin(MaiBotPlugin):
         # 上限 compress_max_input_mb」——max_image_mb 现在是**压缩目标**而不是硬拒线，
         # 图先压再判，否则 2.5MB 的正常截图永远救不回来。压缩关闭时退回老语义。
         gate_mb = (
-            float(icfg.compress_max_input_mb or 0)
+            float(fr_consts.COMPRESS_MAX_INPUT_MB)
             if bool(icfg.compress_enabled)
             else float(icfg.max_image_mb or 0)
         )
         gate_label = (
-            "压缩入口上限（image.compress_max_input_mb）"
+            "压缩入口上限（固定 20MB）"
             if bool(icfg.compress_enabled)
             else "单张上限（image.max_image_mb）"
         )
@@ -2850,9 +2889,9 @@ class FileReaderPlugin(MaiBotPlugin):
             max_images=1,
             max_media_bytes=max(0.0, float(icfg.max_media_total_mb or 0)) * 1024 * 1024,
             max_image_bytes=max(0.0, float(icfg.max_image_mb or 0)) * 1024 * 1024,
-            min_pixels=int(icfg.min_pixels or 0),
-            min_bytes=int(icfg.min_bytes or 0),
-            max_aspect=float(icfg.max_aspect or 0),
+            min_pixels=int(fr_consts.IMAGE_MIN_PIXELS),
+            min_bytes=int(fr_consts.IMAGE_MIN_BYTES),
+            max_aspect=float(fr_consts.IMAGE_MAX_ASPECT),
             stats=stats,
         )
         if not kept:
@@ -2901,19 +2940,17 @@ class FileReaderPlugin(MaiBotPlugin):
             # 关掉压缩 = 退回「原图直送、超限即拒」的老行为，原样返回。
             return fr_image_compress.CompressBatch(images=list(images))
 
-        entry_mb = float(icfg.compress_max_input_mb or 0) if apply_entry_gate else 0.0
+        entry_mb = float(fr_consts.COMPRESS_MAX_INPUT_MB) if apply_entry_gate else 0.0
         batch = await fr_image_compress.compress_for_vlm(
             list(images),
             target_bytes=max(0.0, float(icfg.max_image_mb or 0)) * 1024 * 1024,
-            max_edge=max(0, int(icfg.compress_max_edge or 0)),
-            quality=int(icfg.compress_quality or fr_image_compress.DEFAULT_QUALITY),
-            quality_floor=int(
-                icfg.compress_quality_floor or fr_image_compress.DEFAULT_QUALITY_FLOOR
-            ),
-            max_retries=int(icfg.compress_max_retries or 0),
+            max_edge=max(0, int(fr_consts.COMPRESS_MAX_EDGE)),
+            quality=int(fr_consts.COMPRESS_QUALITY),
+            quality_floor=int(fr_consts.COMPRESS_QUALITY_FLOOR),
+            max_retries=int(fr_consts.COMPRESS_MAX_RETRIES),
             max_input_bytes=max(0.0, entry_mb) * 1024 * 1024,
-            max_pixels=max(0, int(icfg.compress_max_pixels or 0)),
-            fmt_pref=str(icfg.compress_format or "webp"),
+            max_pixels=max(0, int(fr_consts.COMPRESS_MAX_PIXELS)),
+            fmt_pref=str(fr_consts.COMPRESS_FORMAT),
         )
         stats.compressed += batch.compressed
         stats.saved_bytes += batch.saved_bytes
@@ -2949,9 +2986,9 @@ class FileReaderPlugin(MaiBotPlugin):
             max_images=max(0, int(icfg.max_images_per_file or 0)),
             max_media_bytes=max(0.0, float(icfg.max_media_total_mb or 0)) * 1024 * 1024,
             max_image_bytes=max(0.0, float(icfg.max_image_mb or 0)) * 1024 * 1024,
-            min_pixels=int(icfg.min_pixels or 0),
-            min_bytes=int(icfg.min_bytes or 0),
-            max_aspect=float(icfg.max_aspect or 0),
+            min_pixels=int(fr_consts.IMAGE_MIN_PIXELS),
+            min_bytes=int(fr_consts.IMAGE_MIN_BYTES),
+            max_aspect=float(fr_consts.IMAGE_MAX_ASPECT),
             stats=stats,
         )
         if not kept:
@@ -2962,7 +2999,7 @@ class FileReaderPlugin(MaiBotPlugin):
             generate=self._image_generate,
             task_name=str(icfg.task_name or "vlm"),
             max_tokens=int(icfg.max_output_tokens or fr_image.DEFAULT_MAX_OUTPUT_TOKENS),
-            concurrency=max(1, int(icfg.concurrency or 1)),
+            concurrency=max(1, int(fr_consts.IMAGE_CONCURRENCY)),
             timeout=float(icfg.request_timeout or fr_image.DEFAULT_TIMEOUT),
             budget=self._image_budget,
             stats=stats,
@@ -3054,16 +3091,13 @@ class FileReaderPlugin(MaiBotPlugin):
         return fr_image.sniff_image_format(head)
 
     def _napcat_ssl_context(self) -> ssl.SSLContext:
-        """NapCat urllib SSL 上下文缓存（v1.1.0）：create_default_context 是 ms 级 CPU 调用，
-        旧版每次 _napcat_post 新建（每文件 2~3 次请求）；verify_ssl 配置变化时重建。"""
-        verify = bool(self.config.napcat.verify_ssl)
-        if self._napcat_ssl_ctx is None or self._napcat_ssl_verify != verify:
-            ctx = ssl.create_default_context()
-            if not verify:
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-            self._napcat_ssl_ctx = ctx
-            self._napcat_ssl_verify = verify
+        """NapCat HTTPS 的 SSL 上下文缓存（v1.1.0；v2.0.0 起恒开启证书与主机名校验）。
+
+        create_default_context 是 ms 级 CPU 调用，缓存复用；本地 http 地址不经过此上下文。
+        自签证书请让系统信任该证书（或把 CA 装入系统信任库），不再提供跳过校验的开关。
+        """
+        if self._napcat_ssl_ctx is None:
+            self._napcat_ssl_ctx = ssl.create_default_context()
         return self._napcat_ssl_ctx
 
     # ─── NapCat HTTP 兜底（同步实现，调用处包 asyncio.to_thread） ───
@@ -3340,14 +3374,11 @@ class FileReaderPlugin(MaiBotPlugin):
         return data
 
     def _download_verify_setting(self) -> Any:
-        """下载用的 TLS 校验设置（v1.2.0）：默认系统 CA；配了 CA 证书就用该路径；
-        只有显式开 insecure_download 才彻底关闭校验。
+        """下载用的 TLS 校验设置（v2.0.0：恒开启校验）：默认系统 CA；配了 CA 证书就用该路径。
 
-        顺序刻意如此——运行机器有 TLS MITM 代理时，正确做法是把代理根证书路径填进
-        download_ca_bundle（校验照常生效），而不是关掉校验。
+        运行机器有 TLS MITM 代理时，把代理根证书路径填进 download_ca_bundle（校验照常生效）；
+        不再提供跳过证书校验的开关。
         """
-        if bool(self.config.reader.insecure_download):
-            return False
         bundle = str(self.config.reader.download_ca_bundle or "").strip()
         if bundle:
             if Path(bundle).is_file():
@@ -3359,7 +3390,7 @@ class FileReaderPlugin(MaiBotPlugin):
 
     async def _get_http_client(self) -> Any:
         """下载用 httpx 单例（v1.1.0）：连接池复用，免每次下载新建 client 与 SSL 上下文。
-        insecure_download / download_ca_bundle 变化时关闭旧 client 重建。
+        download_ca_bundle 变化时关闭旧 client 重建。
 
         v1.2.0：显式 `follow_redirects=False`——重定向改由 _download 手动逐跳处理，
         每一跳都要重新过域名+地址校验（否则白名单域名可以 302 到 169.254.169.254）。
@@ -3417,7 +3448,7 @@ class FileReaderPlugin(MaiBotPlugin):
 
         运行机器若存在 TLS MITM 代理（proxy-root-ca.cer），HTTPS 会报
         CERTIFICATE_VERIFY_FAILED；建议配 reader.download_ca_bundle 指向代理根证书
-        （校验保持开启），万不得已再用 reader.insecure_download 跳过校验。
+        （校验保持开启；无跳过校验选项）。
 
         v1.8.1 `trusted_source`（仅 SnowLuma 适配器通道传 True）：URL 来自适配器
         RPC 而非消息正文（威胁模型不同——发消息的人控制不了适配器返回什么）。
@@ -3874,7 +3905,7 @@ class FileReaderPlugin(MaiBotPlugin):
         if item is None:
             return None
         ts, text = item
-        ttl = max(1, int(self.config.reader.inject_memo_ttl))
+        ttl = max(1, int(fr_consts.INJECT_MEMO_TTL))
         if time.time() - ts > ttl:
             self._inject_memo.pop((session_id, query_key), None)
             return None
@@ -3968,7 +3999,7 @@ class FileReaderPlugin(MaiBotPlugin):
 
     async def _generate_file_summary(self, entry: Any) -> str:
         """为单个大文件生成 LLM 概要；失败返回空串（静默降级，不影响检索）。"""
-        source_chars = max(1000, int(self.config.reader.summary_source_chars))
+        source_chars = max(1000, int(fr_consts.SUMMARY_SOURCE_CHARS))
         max_len = max(100, int(self.config.reader.summary_max_chars))
         # v1.11.1：max_tokens 不再等于「字数」。真机 11-29 14:33 证据：宿主给出
         # `max_tokens=500，任务=utils`，模型是带思考的 LongCat-2.5，500 个 token 全花在
@@ -4030,7 +4061,7 @@ class FileReaderPlugin(MaiBotPlugin):
 
     def _summary_cooling(self, entry: Any, session_id: str = "", conversation_id: str = "") -> bool:
         """概要失败冷却判断（v1.0.18 C4）：冷却期内不再尝试生成。"""
-        interval = float(self.config.reader.summary_retry_interval)
+        interval = float(fr_consts.SUMMARY_RETRY_INTERVAL)
         if interval <= 0:
             return False
         last_fail = self._summary_failed_ts.get(self._summary_scope(entry, session_id, conversation_id))
@@ -4049,6 +4080,9 @@ class FileReaderPlugin(MaiBotPlugin):
                 if summary:
                     entry.summary = summary
                     self._summary_failed_ts.pop(scope, None)
+                    if session_id and conversation_id:
+                        # v1.13.0：概要落盘（重启后不用重新生成）
+                        await self._persist_session_async(session_id, conversation_id)
                 else:
                     self._summary_failed_ts[scope] = time.time()
             except Exception as e:  # noqa: BLE001
@@ -4065,20 +4099,11 @@ class FileReaderPlugin(MaiBotPlugin):
         if not bool(self.config.reader.summary_enabled):
             return
         limit = max(1, int(self.config.reader.direct_inject_max_chars))
-        await_now = bool(self.config.reader.summary_await_on_inject)
+        # v2.0.0：原 summary_await_on_inject（注入时同步等概要）已删——始终异步生成，不卡 BLOCKING hook
         for entry in vs.files.values():
             if entry.total_chars() <= limit or entry.summary:
                 continue
-            if await_now:
-                if self._summary_cooling(entry, session_id, conversation_id):
-                    continue
-                summary = await self._generate_file_summary(entry)
-                if summary:
-                    entry.summary = summary
-                else:
-                    self._summary_failed_ts[self._summary_scope(entry, session_id, conversation_id)] = time.time()
-            else:
-                self._ensure_summary_async(entry, session_id, conversation_id)
+            self._ensure_summary_async(entry, session_id, conversation_id)
 
     def _cancel_summaries(self, session_id: str, conversation_id: str = "", file_name: str = "") -> None:
         """取消已删除/覆盖文件的概要任务，防止旧任务持有 entry 并回写新 entry。"""
@@ -4167,31 +4192,46 @@ class FileReaderPlugin(MaiBotPlugin):
           | 失败 | 停用 | → 空（调用方走概要兜底）
         """
         started = time.time()
-        try:
-            cand_k = max(1, int(self.config.reader.hybrid_candidate_k or 20))
-        except (TypeError, ValueError):
-            cand_k = 20
+        cand_k = max(1, int(fr_consts.HYBRID_CANDIDATE_K))  # v2.0.0 固定常量
         try:
             top_k = max(1, int(self.config.reader.retrieve_top_k or 6))
         except (TypeError, ValueError):
             top_k = 6
 
         use_lexical = self._hybrid_enabled()
-        qvec = await self._embed_query(query)
+        vector_enabled = self._vector_enabled()
+        # v1.12.0：embed_mode=off 时连查询 embedding 都不调（BLOCKING hook 省掉最长 8s 的等待）
+        qvec = await self._embed_query(query) if vector_enabled else None
+        if qvec is not None:
+            stored_dim = int(getattr(vs, "vector_dim", 0) or 0)
+            qdim = len(qvec)
+            if stored_dim and (stored_dim < 0 or qdim != stored_dim):
+                # v1.13.0：嵌入模型换了（维度不同/库内混合维度）→ 旧向量作废：
+                # 本轮退回纯词法，丢弃旧向量并后台按新模型重算（D3）
+                self.ctx.logger.warning(
+                    "向量维度不一致（库内 %s 维 vs 当前查询 %d 维，嵌入模型可能已更换）：旧向量作废，本轮退回纯词法并后台重算",
+                    stored_dim if stored_dim > 0 else "混合",
+                    qdim,
+                )
+                qvec = None
+                self._invalidate_vectors_bg(vs, reason=f"库内{stored_dim}维/查询{qdim}维")
         # v1.6.0：词法与向量的 CPU/大数组工作一起移出事件循环，并在同一索引代际
         # 与同一把锁下执行；查询 embedding 的网络等待不在锁内。
         lexical_hits, vector_hits = await asyncio.to_thread(
             vs.retrieve_both, qvec, query, cand_k, use_lexical=use_lexical
         )
+        lexical_active = bool(getattr(vs, "lexical_active", False))
 
         if qvec is None:
-            mode = "lexical" if lexical_hits else "unavailable"
+            # v1.12.0（D7）：词法确实跑了（启用且未被停用）就算「已检索但无命中」，
+            # 标 lexical 而不是 unavailable——概要兜底只留给两路全挂。
+            mode = "lexical" if (lexical_hits or (use_lexical and lexical_active)) else "unavailable"
         elif not lexical_hits:
             mode = "vector"
         else:
             mode = "hybrid"
 
-        fused = rrf_fuse(vector_hits, lexical_hits, rrf_k=int(self.config.reader.rrf_k or 60))
+        fused = rrf_fuse(vector_hits, lexical_hits, rrf_k=int(fr_consts.RRF_K))
         gated = apply_relevance_gate(
             fused,
             min_score=float(self.config.reader.retrieve_min_score or 0.0),
@@ -4208,6 +4248,9 @@ class FileReaderPlugin(MaiBotPlugin):
             "session_id": session_id,
             "query": query,
             "mode": mode,
+            "embed_mode": self._embed_mode(),
+            "vector_enabled": vector_enabled,
+            "lexical_active": lexical_active,
             "vector_candidates": len(vector_hits),
             "lexical_candidates": len(lexical_hits),
             "fused": len(fused),
@@ -4537,6 +4580,8 @@ class FileReaderPlugin(MaiBotPlugin):
                 by_file.setdefault(str(h.get("file_name")), []).append(str(h.get("text", "")))
             for fname, texts in by_file.items():
                 parts.append(f"《{fname}》\n" + "\n".join(texts))
+            if diag.get("mode") == "lexical":
+                parts.append(self._KEYWORD_MODE_NOTE)
             inject_text = "\n\n".join(parts)
             self._memo_put(session_id, memo_key, inject_text)
             self._touch_injected(vs, list(by_file.keys()), session_id, memo_key)
@@ -4656,6 +4701,10 @@ class FileReaderPlugin(MaiBotPlugin):
     # 「模型已经拿到文件内容了」，否则 hook 会紧接着再注入一遍。
     _TOOL_TEXT_MARK = "【文件检索】"
 
+    #: v1.12.0（D5）：纯词法（关键词）检索时给模型的说明，附在注入文本/工具返回末尾。
+    #: 只给模型看，不改群回执文案；/file_status 里另有检索模式一行。
+    _KEYWORD_MODE_NOTE = "（说明：当前为关键词匹配检索，未做语义检索；同义改写或概括类问法可能搜不到对应内容。）"
+
     #: v1.11.0：入库完成唤醒 Planner 的最小耗时门槛（秒）。低于这个值说明解析很快，
     #: 用户大概率没经历「等」的过程，多花一次模型调用没有收益。
     #: 用类常量而不是配置键——本次只打算新增两个键，配置面不再膨胀。
@@ -4694,6 +4743,31 @@ class FileReaderPlugin(MaiBotPlugin):
         vs.touch_files(list(file_names))
         if not self._tick_rounds_once(vs, query_key, session_id=session_id, file_names=file_names):
             return
+        # v1.13.0：滑动续期/轮次变了就后台回写落盘（合并同会话重复请求），重启后过期判定用新鲜时间戳
+        self._schedule_persist(vs)
+
+    def _schedule_persist(self, vs: Any) -> None:
+        """后台落盘某会话（轻量回写用）：同一会话已有待写任务时合并，不重复排队。"""
+        key = self._find_session_key(vs)
+        if key is None:
+            return
+        pending = getattr(self, "_persist_pending", None)
+        if pending is None:
+            pending = self._persist_pending = set()
+        if key in pending:
+            return
+        pending.add(key)
+
+        async def _run() -> None:
+            try:
+                await self._persist_session_async(key[0], key[1])
+            finally:
+                pending.discard(key)
+
+        try:
+            self._spawn_bg(_run())
+        except Exception:  # noqa: BLE001
+            pending.discard(key)
 
     # ─── 解析失败通知（v1.3.0） ──────────────────────────────────
     def _add_notice(self, session_id: str, name: str, reason: str) -> None:
@@ -4720,7 +4794,7 @@ class FileReaderPlugin(MaiBotPlugin):
         if not notices:
             self._file_notices.pop(session_id, None)
             return ""
-        ttl = max(1, int(self.config.reader.parse_notice_ttl or 600))
+        ttl = max(1, int(fr_consts.PARSE_NOTICE_TTL))
         now = time.time()
         lines: list[str] = []
         keep: list[dict] = []
@@ -4768,7 +4842,13 @@ class FileReaderPlugin(MaiBotPlugin):
         if not session_id:
             return True, "无法定位当前会话，清除失败。", 0
 
+        # v1.13.0：先记下该会话所有对话键，清库后同步删除对应落盘文件（否则重启后又冒出来）
+        persist_keys = {k for k in self._store._sessions if k[0] == session_id} | {
+            k for k in self._persist_meta if k[0] == session_id
+        }
         removed = self._store.drop(session_id)
+        for _sid, _cid in persist_keys:
+            await asyncio.to_thread(self._delete_persisted, _sid, _cid)
         self._memo_invalidate_session(session_id)  # v1.0.18 C3：清文件后失效注入缓存
         self._clear_notices(session_id)  # v1.3.0：连失败通知一起清掉
         self._cancel_summaries(session_id)
@@ -4791,7 +4871,14 @@ class FileReaderPlugin(MaiBotPlugin):
         total_files = sum(len(vs.files) for vs in self._store._sessions.values())
         total_chunks = sum(vs.total_chunks() for vs in self._store._sessions.values())
         sessions = len(self._store._sessions)
-        embed_state = "正常" if self._embedding_ok else f"异常({self._embedding_err})"
+        embed_mode = self._embed_mode()
+        if embed_mode == "off":
+            embed_state = "已关闭（embed_mode=off，纯词法模式）"
+        else:
+            embed_state = "正常" if self._embedding_ok else f"异常({self._embedding_err})"
+        lexical_only_files = sum(
+            1 for vs in self._store._sessions.values() for entry in vs.files.values() if not entry.has_vectors
+        )
         diag = self._store.diagnostics()
         lines = [
             "📊 文件读取插件状态：",
@@ -4803,7 +4890,13 @@ class FileReaderPlugin(MaiBotPlugin):
             f"- 处理槽: 活跃≤{int(self.config.reader.active_file_limit or 0)} / 队列≤{int(self.config.reader.pending_file_limit or 0)}"
             f"（累计接收 {self._load_metrics['accepted']}，队列拒绝 {self._load_metrics['rejected_queue']}，预算拒绝 {self._load_metrics['rejected_memory']}）",
             f"- 临时/重试包磁盘: {self._retry_disk_bytes / 1048576:.1f}MB / {int(self.config.reader.retry_disk_budget_mb or 0)}MB（{len(self._embed_retry_queue)} 项）",
+            f"- 持久化落盘: 会话 {len(self._persist_meta)} 个 / {sum(int(v.get('bytes') or 0) for v in self._persist_meta.values()) / 1048576:.1f}MB / 上限 {int(self.config.reader.persist_disk_budget_mb or 0) or '不限'}MB（重启后据此恢复）",
             f"- 嵌入模型: {embed_state}",
+            *(
+                [f"- 纯词法文件: {lexical_only_files} 个（仅关键词检索可命中，未建立语义向量）"]
+                if lexical_only_files
+                else []
+            ),
             f"- 分块: {self.config.reader.chunk_size}/{self.config.reader.chunk_overlap}",
             f"- PDF 页数上限: {int(self.config.reader.pdf_max_pages or 0) or '不限'}",
             f"- 检索 Top-K: {self.config.reader.retrieve_top_k}",
@@ -4836,9 +4929,9 @@ class FileReaderPlugin(MaiBotPlugin):
             if fr_image_compress.pil_available():
                 _webp = "webp" if fr_image_compress.webp_available() else "webp不可用→jpeg"
                 compress_text = (
-                    f"压缩≤{int(icfg.compress_max_edge or 0)}px/"
-                    f"{icfg.compress_format}-q{int(icfg.compress_quality or 0)}"
-                    f"~{int(icfg.compress_quality_floor or 0)}（{_webp}）"
+                    f"压缩≤{int(fr_consts.COMPRESS_MAX_EDGE)}px/"
+                    f"{fr_consts.COMPRESS_FORMAT}-q{int(fr_consts.COMPRESS_QUALITY)}"
+                    f"~{int(fr_consts.COMPRESS_QUALITY_FLOOR)}（{_webp}）"
                 )
             else:
                 compress_text = "压缩=不可用（Pillow 缺失，原图直送）"
@@ -4848,7 +4941,7 @@ class FileReaderPlugin(MaiBotPlugin):
             f"- 图片理解: {'启用' if icfg.enabled else '停用'} (task_name={icfg.task_name}, "
             f"≤{int(icfg.max_images_per_file or 0)} 张/文件, "
             f"压缩后≤{icfg.max_image_mb}MB/张, "
-            f"并发{int(icfg.concurrency or 1)}, 今日预算={img_budget})"
+            f"并发{int(fr_consts.IMAGE_CONCURRENCY)}, 今日预算={img_budget})"
             f"｜{compress_text}"
             f"｜扫描件 PDF 整页识别: {'可用' if img_pdf_ok else '不可用（需 pypdfium2 + Pillow）'}"
         )
@@ -4858,7 +4951,10 @@ class FileReaderPlugin(MaiBotPlugin):
             for note in last_img.notes[:3]:
                 lines.append(f"    · {note}")
         if self._embed_retry_queue:
-            names = "、".join(f"{item['name']}(第{item['attempts']}次)" for item in self._embed_retry_queue[:5])
+            names = "、".join(
+                f"{item['name']}(第{item['attempts']}次{',补向量' if item.get('degraded') else ''})"
+                for item in self._embed_retry_queue[:5]
+            )
             lines.append(f"- ⏳ 待重试入库: {len(self._embed_retry_queue)} 个 — {names}")
         # v1.3.9：解析中的文件单独列出来。长解析期间「已入库文件 = 0」很容易被误读成文件丢了，
         # 这一行直接回答「是不是还在处理」。
@@ -4878,9 +4974,15 @@ class FileReaderPlugin(MaiBotPlugin):
         # v1.3.0 检索诊断：没有 recall@k 评测集时，这是唯一能回答「为什么没检索到」的窗口。
         # 只输出模式/候选数/分数/耗时，不输出正文。
         override_note = "（运行期覆盖）" if self._hybrid_override is not None else ""
-        lines.append(
-            f"- 检索模式: {'向量 + 词法(BM25)' if self._hybrid_enabled() else '纯向量'}{override_note}"
-        )
+        if embed_mode == "off":
+            retrieval_mode = (
+                "纯词法(BM25，embed_mode=off 不调用向量模型)"
+                if self._hybrid_enabled()
+                else "无（向量已关闭且 BM25 已停用）"
+            )
+        else:
+            retrieval_mode = "向量 + 词法(BM25)" if self._hybrid_enabled() else "纯向量"
+        lines.append(f"- 检索模式: {retrieval_mode}{override_note}")
         # v1.10.0：分词器状态——「切了 jieba 却没生效」是排查检索变差的第一个分叉点
         _tok_mode = lexical_index.get_tokenizer_mode()
         _tok_ok, _tok_reason = lexical_index.jieba_state()
@@ -5166,6 +5268,8 @@ class FileReaderPlugin(MaiBotPlugin):
             by_file.setdefault(str(h.get("file_name")), []).append(str(h.get("text", "")))
         for fname, texts in by_file.items():
             parts.append(f"《{fname}》\n" + "\n".join(texts))
+        if diag.get("mode") == "lexical":
+            parts.append(self._KEYWORD_MODE_NOTE)
         self._touch_injected(vs, list(by_file.keys()), resolved_sid, query)
         return {"content": "\n\n".join(parts)}
 
@@ -5182,6 +5286,9 @@ class FileReaderPlugin(MaiBotPlugin):
         total_removed = 0
         if not hasattr(self, "_pending_cancel_scopes"):
             self._pending_cancel_scopes = []
+        if not hasattr(self, "_persist_meta"):
+            self._persist_meta = {}
+        dirty_persist: set[tuple[str, str]] = set()
         in_flight = set(self._inflight)  # v1.3.8：快照，避免迭代中被改（dict 取键，计数>0 即保护）
         for (sid, cid), vs in list(self._store._sessions.items()):
             if (sid, cid) in in_flight:
@@ -5195,15 +5302,24 @@ class FileReaderPlugin(MaiBotPlugin):
                 self._memo_invalidate_session(sid)  # v1.0.18 C3：清理后失效该会话注入缓存
                 for fname in removed:
                     self._pending_cancel_scopes.append((sid, cid, fname))
+                dirty_persist.add((sid, cid))  # v1.13.0：过期删除后同步重写/删除落盘
             total_removed += len(removed)
             # v1.1.0：文件清空后回收空会话壳——旧版 (sid,cid)→空 VectorStore 永久驻留，
             # 长期运行的 bot 会话数无界增长
             if not vs.files:
                 self._pending_cancel_scopes.append((sid, cid, ""))
                 self._store.drop(sid, cid)
+                # v1.13.0：会话清空则删掉落盘文件，避免重启后过期文件复活
+                if hasattr(self, "_delete_persisted"):
+                    self._delete_persisted(sid, cid)
+                dirty_persist.discard((sid, cid))
                 # v1.4.0：会话被回收，重发缓存的键一并失效（否则下次重发会命中不存在的库）
                 for hk in [k for k in self._hash_index if k[0] == sid and k[1] == cid]:
                     self._hash_index.pop(hk, None)
+        # v1.13.0：还有剩余文件的会话把剔除后的状态落盘
+        if hasattr(self, "_persist_session"):
+            for sid, cid in dirty_persist:
+                self._persist_session(sid, cid)
         if total_removed:
             self.ctx.logger.info("后台清理：移除 %d 个过期文件", total_removed)
         # v1.4.0：重发缓存跟着库状态走——指向已删文件/已回收会话的键一律作废，
@@ -5218,7 +5334,7 @@ class FileReaderPlugin(MaiBotPlugin):
     def _prune_notices(self) -> None:
         """清理已投递、超 TTL、空列表和空会话键（v1.6.0）。"""
         now = time.time()
-        ttl = max(1, int(self.config.reader.parse_notice_ttl or 600))
+        ttl = max(1, int(fr_consts.PARSE_NOTICE_TTL))
         for sid in list(self._file_notices.keys()):
             keep = [
                 n for n in (self._file_notices.get(sid) or [])
@@ -5233,7 +5349,7 @@ class FileReaderPlugin(MaiBotPlugin):
         async def loop() -> None:
             while True:
                 try:
-                    await asyncio.sleep(self.config.reader.cleanup_interval * 60)
+                    await asyncio.sleep(fr_consts.CLEANUP_INTERVAL_MIN * 60)
                     self._pending_cancel_scopes = []
                     # 清理只做短列表操作（BM25 有 200k token 上限）；保持在事件循环线程，
                     # 避免与 hook 并发修改 _hash_index/_memo/_notices 等字典。
@@ -5259,6 +5375,296 @@ class FileReaderPlugin(MaiBotPlugin):
         while len(self._summary_failed_ts) > 256:
             oldest = min(self._summary_failed_ts, key=lambda k: self._summary_failed_ts[k])
             self._summary_failed_ts.pop(oldest, None)
+
+    # ─── 会话文件库持久化（v1.13.0：重启后文件仍可读） ───────────
+    # 每会话一个 JSON（chunks+向量 float32 base64+元数据），原子写；启动时同步恢复。
+    # 预算：内存按 data_budget_mb 从最近使用开始装；磁盘按 persist_disk_budget_mb LRU 淘汰。
+    def _persist_dir(self) -> Path:
+        return Path(self._store.data_dir) / "persist"
+
+    def _persist_path(self, session_id: str, conversation_id: str) -> Path:
+        key = f"{session_id}\x1f{conversation_id}".encode("utf-8")
+        return self._persist_dir() / f"{hashlib.sha1(key).hexdigest()}.json"
+
+    @staticmethod
+    def _entry_expired(
+        entry: Any, now: float, retention_seconds: float, max_rounds: int, absolute_ttl_seconds: float
+    ) -> bool:
+        """与 VectorStore.cleanup_expired 同口径的三条过期判定（装载/重写落盘时复用）。"""
+        if (now - float(entry.last_used or 0.0)) > retention_seconds:
+            return True
+        if entry.rounds >= max_rounds:
+            return True
+        if absolute_ttl_seconds and (now - float(entry.upload_time or 0.0)) > absolute_ttl_seconds:
+            return True
+        return False
+
+    def _delete_persisted(self, session_id: str, conversation_id: str) -> None:
+        """删除某会话的落盘文件与索引。"""
+        key = (session_id, conversation_id)
+        meta = self._persist_meta.pop(key, None)
+        path = Path(meta["path"]) if meta and meta.get("path") else self._persist_path(session_id, conversation_id)
+        try:
+            if path.exists():
+                os.remove(path)
+        except OSError:
+            pass
+
+    def _evict_persisted(self, session_id: str, conversation_id: str, reason: str) -> None:
+        """淘汰一个会话的落盘数据（同时移出内存与重发缓存），供磁盘上限 LRU 用。"""
+        meta = self._persist_meta.get((session_id, conversation_id)) or {}
+        size = int(meta.get("bytes") or 0)
+        self._delete_persisted(session_id, conversation_id)
+        removed = self._store.drop(session_id, conversation_id)
+        self._memo_invalidate_session(session_id)
+        for hk in [k for k in self._hash_index if k[0] == session_id and k[1] == conversation_id]:
+            self._hash_index.pop(hk, None)
+        self.ctx.logger.info(
+            "持久化磁盘超限（%s）：淘汰最久未使用的会话 %s/%s（%d 字节，移出 %d 个文件）",
+            reason,
+            session_id,
+            conversation_id,
+            size,
+            removed,
+        )
+
+    def _persist_session(self, session_id: str, conversation_id: str) -> bool:
+        """把某会话当前文件库落盘（v1.13.0）。同步、可在工作线程调用；失败只记日志不抛。
+
+        超 `persist_disk_budget_mb` 时按最久未使用淘汰其它会话的落盘数据（同时移出内存）；
+        淘汰后仍放不下（受保护/单会话就超限）则放弃本次落盘、内存照常可用，返回 False。
+        """
+        if not hasattr(self, "_persist_meta"):
+            self._persist_meta = {}
+        key = (session_id, conversation_id)
+        try:
+            vs = self._store.get(session_id, conversation_id)
+            path = self._persist_path(session_id, conversation_id)
+            if vs is None or not vs.files:
+                self._delete_persisted(session_id, conversation_id)
+                return True
+            entries = list(vs.files.values())
+            last_active = max(float(e.last_used or 0.0) for e in entries) or time.time()
+            data = fr_persist.dumps_session(session_id, conversation_id, entries)
+            budget_mb = max(0, int(self.config.reader.persist_disk_budget_mb or 0))
+            budget = budget_mb * 1024 * 1024 if budget_mb else 0
+            if budget:
+                protected = {key} | set(self._inflight.keys())
+                while True:
+                    victims = [
+                        (k, m)
+                        for k, m in self._persist_meta.items()
+                        if k != key and k not in protected
+                    ]
+                    total_other = sum(int(m.get("bytes") or 0) for _, m in victims)
+                    if total_other + len(data) <= budget or not victims:
+                        break
+                    victim_key, _victim_meta = min(
+                        victims, key=lambda kv: float(kv[1].get("last_active_at") or 0.0)
+                    )
+                    self._evict_persisted(victim_key[0], victim_key[1], f"上限{int(budget_mb)}MB")
+                total_other = sum(
+                    int(m.get("bytes") or 0) for k, m in self._persist_meta.items() if k != key
+                )
+                if total_other + len(data) > budget:
+                    self.ctx.logger.warning(
+                        "会话 %s/%s 落盘放弃：%d 字节会超过持久化上限 %dMB（其它受保护会话已占用 %dMB）",
+                        session_id,
+                        conversation_id,
+                        len(data),
+                        int(budget_mb),
+                        total_other // 1048576,
+                    )
+                    return False
+            fr_persist.write_atomic(path, data)
+            self._persist_meta[key] = {
+                "path": str(path),
+                "bytes": len(data),
+                "last_active_at": last_active,
+            }
+            return True
+        except Exception as e:  # noqa: BLE001  持久化失败绝不能影响主流程
+            self.ctx.logger.warning("持久化会话 %s/%s 失败: %s", session_id, conversation_id, e)
+            return False
+
+    async def _persist_session_async(self, session_id: str, conversation_id: str) -> None:
+        """工作线程里落盘，避免大文件 JSON 序列化阻塞事件循环。"""
+        try:
+            await asyncio.to_thread(self._persist_session, session_id, conversation_id)
+        except Exception as e:  # noqa: BLE001
+            self.ctx.logger.warning("持久化会话异常: %s", e)
+
+    def _load_persisted_sessions(self) -> None:
+        """启动时同步恢复落盘会话（v1.13.0）。
+
+        1. 扫 persist 目录 → 逐会话解码；过期条目（按当前保留期三条判定）剔除并重写/删盘；
+        2. 全局内存预算 data_budget_mb 内按 last_used 从新到旧装入条目，装不下的留盘不装；
+        3. 重建重发缓存 _hash_index（同会话重发同一文件仍可秒回）。
+        """
+        pdir = self._persist_dir()
+        if not pdir.is_dir():
+            return
+        now = time.time()
+        retention = float(self.config.reader.file_retention_time or 0) * 60.0
+        max_rounds = int(self.config.reader.file_max_rounds or 0)
+        try:
+            absolute_ttl = float(self.config.reader.file_absolute_ttl or 0) * 60.0
+        except (TypeError, ValueError):
+            absolute_ttl = 0.0
+        budget_mb = max(0, int(self.config.reader.data_budget_mb or 0))
+        budget_bytes = budget_mb * 1024 * 1024 if budget_mb else None
+
+        candidates: list[tuple[float, str, str, Any]] = []
+        expired_dropped = 0
+        corrupt = 0
+        for path in sorted(pdir.glob("*.json")):
+            try:
+                payload = fr_persist.loads_session(path.read_bytes())
+                sid = str(payload["session_id"])
+                cid = str(payload["conversation_id"])
+                raw_files = payload.get("files") or {}
+                kept: dict[str, Any] = {}
+                for fname, fdata in raw_files.items():
+                    try:
+                        entry = fr_persist.deserialize_entry(str(fname), fdata)
+                    except Exception as e:  # noqa: BLE001
+                        corrupt += 1
+                        self.ctx.logger.warning("持久化文件 %s 的条目《%s》非法，跳过: %s", path.name, fname, e)
+                        continue
+                    if self._entry_expired(entry, now, retention, max_rounds, absolute_ttl):
+                        expired_dropped += 1
+                        continue
+                    kept[str(fname)] = entry
+                # 过期/损坏条目剔除后同步磁盘（避免下次启动重复扫描）
+                if len(kept) != len(raw_files):
+                    if kept:
+                        data = fr_persist.dumps_session(sid, cid, list(kept.values()))
+                        fr_persist.write_atomic(path, data)
+                    else:
+                        self._delete_persisted(sid, cid)
+                        continue
+                last_active = float(payload.get("last_active_at") or 0.0) or max(
+                    (float(e.last_used or 0.0) for e in kept.values()), default=now
+                )
+                self._persist_meta[(sid, cid)] = {
+                    "path": str(path),
+                    "bytes": int(path.stat().st_size),
+                    "last_active_at": last_active,
+                }
+                for entry in kept.values():
+                    candidates.append((float(entry.last_used or 0.0), sid, cid, entry))
+            except Exception as e:  # noqa: BLE001
+                corrupt += 1
+                self.ctx.logger.warning("持久化文件 %s 无法读取，跳过: %s", path.name, e)
+
+        # 内存预算内从最近使用开始装（装不下留盘不装，下次启动/腾出预算后仍可恢复）
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        used = 0
+        skipped_budget = 0
+        per_session: dict[tuple[str, str], list[Any]] = {}
+        for _last_used, sid, cid, entry in candidates:
+            size = entry_heap_bytes(entry)
+            if budget_bytes is not None and used + size > budget_bytes:
+                skipped_budget += 1
+                continue
+            used += size
+            per_session.setdefault((sid, cid), []).append(entry)
+
+        restored_files = 0
+        for (sid, cid), entries in per_session.items():
+            vs = self._get_vs(sid, cid)
+            vs.restore_entries(entries)
+            for entry in entries:
+                if entry.sha256:
+                    self._hash_index[(sid, cid, entry.sha256)] = entry.file_name
+            restored_files += len(entries)
+        if self._persist_meta or restored_files or expired_dropped or corrupt:
+            self.ctx.logger.info(
+                "持久化恢复完成：落盘会话 %d 个，装入会话 %d / 文件 %d（约 %.1fMB）；剔除过期条目 %d 个、损坏 %d 项、超内存预算留盘 %d 个",
+                len(self._persist_meta),
+                len(per_session),
+                restored_files,
+                used / 1048576,
+                expired_dropped,
+                corrupt,
+                skipped_budget,
+            )
+
+    def _find_session_key(self, vs: Any) -> Optional[tuple[str, str]]:
+        """按对象身份反查 VectorStore 的 (session_id, conversation_id) 键。"""
+        for key, candidate in self._store._sessions.items():
+            if candidate is vs:
+                return key
+        return None
+
+    def _invalidate_vectors_bg(self, vs: Any, reason: str = "") -> None:
+        """会话向量与当前嵌入模型不一致：同步清掉旧向量（轻），后台落盘 + 排入重算队列。"""
+        try:
+            dropped = vs.drop_all_vectors()
+        except Exception as e:  # noqa: BLE001
+            self.ctx.logger.warning("丢弃旧向量失败: %s", e)
+            return
+        if not dropped:
+            return
+        key = self._find_session_key(vs)
+        if key is None:
+            return
+        sid, cid = key
+        self._memo_invalidate_session(sid)
+        self.ctx.logger.warning(
+            "会话 %s/%s 的 %d 个文件旧向量已丢弃（%s），本轮退回纯词法，后台按新模型重算",
+            sid,
+            cid,
+            dropped,
+            reason or "嵌入模型维度变化",
+        )
+        try:
+            self._spawn_bg(self._rebuild_vectors_task(vs, sid, cid))
+        except Exception as e:  # noqa: BLE001
+            self.ctx.logger.warning("排入向量重算任务失败: %s", e)
+
+    async def _rebuild_vectors_task(self, vs: Any, sid: str, cid: str) -> None:
+        """后台把被清掉向量的条目按当前模型重算（复用补向量重试队列/重试包机制）。"""
+        try:
+            await self._persist_session_async(sid, cid)  # 先落盘「仅词法」状态
+            if not self._vector_enabled():
+                return
+            enqueued = 0
+            for entry in list(vs.files.values()):
+                if entry.has_vectors:
+                    continue
+                digest = str(entry.sha256 or "")
+                try:
+                    bundle_path, bundle_bytes = await asyncio.to_thread(
+                        self._persist_retry_bundle,
+                        entry.file_name,
+                        list(entry.chunks),
+                        int(entry.source_chars or 0),
+                        bool(entry.is_audio),
+                        digest,
+                        is_video=bool(entry.is_video),
+                        is_image=bool(entry.is_image),
+                    )
+                except Exception as e:  # noqa: BLE001
+                    self.ctx.logger.warning("向量重算：文件 %s 重试包落盘失败（%s）", entry.file_name, e)
+                    continue
+                await self._enqueue_embed_retry(
+                    sid,
+                    cid,
+                    "",
+                    entry.file_name,
+                    bundle_path,
+                    bundle_bytes,
+                    digest=digest,
+                    degraded=True,
+                    notify=False,
+                )
+                enqueued += 1
+            self.ctx.logger.info("已为会话 %s/%s 的 %d 个文件排入向量重算队列", sid, cid, enqueued)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.ctx.logger.warning("向量重算任务异常: %s", e)
 
     # ─── embedding 失败后台重试队列（v1.0.11 / v1.6.0 重试包） ─────
     def _persist_retry_bundle(
@@ -5321,8 +5727,15 @@ class FileReaderPlugin(MaiBotPlugin):
         bundle_bytes: int,
         *,
         digest: str = "",
+        degraded: bool = False,
+        notify: bool = True,
     ) -> None:
-        """把已分块文本的重试包放进后台队列。"""
+        """把已分块文本的重试包放进后台队列。
+
+        v1.12.0：`degraded=True` 表示文件已按纯词法入库，这里补的是语义向量
+        （成功后替换同名条目升级为向量+词法）；False = 旧行为（文件尚未入库）。
+        v1.13.0：`notify=False` 用于向量重算（后台触发、无原始消息流，不发回执）。
+        """
         # 同会话同名文件只保留最新一代重试包
         for item in list(self._embed_retry_queue):
             if item["session_id"] == session_id and item["name"] == name:
@@ -5343,8 +5756,11 @@ class FileReaderPlugin(MaiBotPlugin):
                 "sha256": digest,
                 "attempts": 0,
                 "next_ts": time.time() + 30.0,
+                "degraded": bool(degraded),
             }
         )
+        if not notify:
+            return
         await self._reply_error(
             stream_id,
             f"⚠️ 文件「{name}」已收到、内容也读出来了，但嵌入模型暂时无响应。"
@@ -5376,162 +5792,234 @@ class FileReaderPlugin(MaiBotPlugin):
             while True:
                 try:
                     await asyncio.sleep(20.0)  # 扫描频率 20s；条目自身带 next_ts 控制实际节奏
-                    if not self._embed_retry_queue:
-                        continue
-                    now = time.time()
-                    due = [item for item in self._embed_retry_queue if now >= item["next_ts"]]
-                    if not due:
-                        continue
-                    interval = max(0.5, float(self.config.reader.embed_retry_interval)) * 60.0
-                    still_queued: list[dict[str, Any]] = [
-                        item for item in self._embed_retry_queue if now < item["next_ts"]
-                    ]
-                    for item in due:
-                        item["attempts"] += 1
-                        # max_retries 重试时实时读配置（长拥塞里热改立即生效）
-                        max_retries = max(1, int(self.config.reader.embed_max_retries))
-                        bundle_path = str(item.get("bundle_path") or item.get("tmp_path") or "")
-                        if not bundle_path or not os.path.exists(bundle_path):
-                            self.ctx.logger.error(
-                                "文件 %s 的重试包已丢失，放弃重试（请重新发送文件）", item["name"]
-                            )
-                            self._discard_retry_bundle(item)
-                            await self._reply_error(
-                                item["stream_id"],
-                                f"⚠️ 文件「{item['name']}」的缓存已被系统清理，无法自动重试，麻烦重新发送一次文件。",
-                                reason="embed_retry_bundle_lost",
-                            )
-                            continue
-                        try:
-                            bundle = await asyncio.to_thread(self._read_retry_bundle, bundle_path)
-                            chunks = [str(c) for c in bundle.get("chunks") or []]
-                            source_chars = int(bundle.get("source_chars") or 0)
-                            is_audio = bool(bundle.get("is_audio"))
-                            is_video = bool(bundle.get("is_video"))
-                            is_image = bool(bundle.get("is_image"))
-                            await self._active_sem.acquire()
-                            try:
-                                store_key = (item["session_id"], item["conversation_id"])
-                                vs = self._store.get_or_create(
-                                    item["session_id"],
-                                    item["conversation_id"],
-                                    self._embed,
-                                    self.config.reader.chunk_size,
-                                    self.config.reader.chunk_overlap,
-                                    self.config.reader.retrieve_top_k,
-                                    chunk_merge=bool(self.config.reader.chunk_merge_enabled),
-                                    retrieve_use_matrix=bool(self.config.reader.retrieve_use_matrix),
-                                    lexical_max_tokens=int(self.config.reader.lexical_max_tokens or 0),
-                                    lexical_max_postings=int(self.config.reader.lexical_max_postings or 0),
-                                )
-                                budget_mb = max(0, int(self.config.reader.data_budget_mb or 0))
-                                budget_bytes = budget_mb * 1024 * 1024 if budget_mb else None
-                                other_bytes = self._store.total_estimated_bytes(exclude=store_key)
-                                global_lex = max(0, int(self.config.reader.lexical_global_max_tokens or 0))
-                                per_lex = max(0, int(self.config.reader.lexical_max_tokens or 0))
-                                if global_lex:
-                                    remaining = max(
-                                        0,
-                                        global_lex - self._store.total_lexical_tokens(exclude=store_key),
-                                    )
-                                    lex_budget = min(per_lex, remaining) if per_lex else remaining
-                                    lex_budget = max(1, lex_budget)
-                                else:
-                                    lex_budget = per_lex
-                                entry = await vs.add_chunks(
-                                    item["name"],
-                                    chunks,
-                                    source_chars=source_chars,
-                                    is_audio=is_audio,
-                                    is_video=is_video,
-                                    is_image=is_image,
-                                    budget_bytes=budget_bytes,
-                                    other_bytes=other_bytes,
-                                    lexical_token_budget=lex_budget,
-                                )
-                            finally:
-                                self._active_sem.release()
-                        except MemoryBudgetExceeded as e:
-                            self._discard_retry_bundle(item)
-                            await self._reply_error(
-                                item["stream_id"],
-                                f"⚠️ 文件「{item['name']}」重试时数据预算仍不足：{e}。"
-                                "请先 /clear_file 或稍后重新发送。",
-                                reason="memory_full",
-                            )
-                            continue
-                        except fr_audio.AudioUnsupportedError as e:
-                            self.ctx.logger.warning("音频 %s 重试中被确定性拒绝，放弃: %s", item["name"], e)
-                            self._discard_retry_bundle(item)
-                            await self._reply_error(
-                                item["stream_id"], f"⚠️ {e}", reason="audio_rejected",
-                            )
-                            continue
-                        except fr_video.VideoUnsupportedError as e:
-                            self.ctx.logger.warning("视频 %s 重试中被确定性拒绝，放弃: %s", item["name"], e)
-                            self._discard_retry_bundle(item)
-                            await self._reply_error(
-                                item["stream_id"], f"⚠️ {e}", reason="video_rejected",
-                            )
-                            continue
-                        except Exception as e:  # noqa: BLE001
-                            if item["attempts"] >= max_retries:
-                                self.ctx.logger.error(
-                                    "文件 %s 重试 %d 次仍失败，放弃: %s", item["name"], item["attempts"], e
-                                )
-                                self._discard_retry_bundle(item)
-                                await self._reply_error(
-                                    item["stream_id"],
-                                    f"⚠️ 文件「{item['name']}」自动重试 {item['attempts']} 次仍未入库"
-                                    "（嵌入模型持续无响应），麻烦重新发送一次文件。",
-                                    reason="embed_retries_exhausted",
-                                )
-                                continue
-                            item["next_ts"] = time.time() + interval
-                            still_queued.append(item)
-                            self.ctx.logger.warning(
-                                "文件 %s 重试第 %d/%d 次失败，%.0f 分钟后再试: %s",
-                                item["name"],
-                                item["attempts"],
-                                max_retries,
-                                interval / 60.0,
-                                e,
-                            )
-                            continue
-                        # 成功入库：释放重试包并走正常入库收尾
-                        self._discard_retry_bundle(item)
-                        self._reassert_vs(item["session_id"], item["conversation_id"], vs)
-                        digest = str(item.get("sha256") or "")
-                        if digest:
-                            self._hash_index[(item["session_id"], item["conversation_id"], digest)] = item["name"]
-                            self._prune_hash_index()
-                        self._memo_invalidate_session(item["session_id"])
-                        self._clear_notices(item["session_id"], item["name"])
-                        if (
-                            bool(self.config.reader.summary_enabled)
-                            and entry.total_chars() > max(1, int(self.config.reader.direct_inject_max_chars))
-                            and not entry.summary
-                        ):
-                            self._ensure_summary_async(entry, item["session_id"], item["conversation_id"])
-                        self.ctx.logger.info(
-                            "重试入库成功 %s：%d 块（第 %d 次尝试，session=%s）",
-                            item["name"],
-                            len(entry.chunks),
-                            item["attempts"],
-                            item["session_id"],
-                        )
-                        if not self.config.reader.silent_success:
-                            await self._reply(
-                                item["stream_id"],
-                                f"📄 文件「{item['name']}」已重试入库成功，切成 {len(entry.chunks)} 块。现在可以直接问我内容了。",
-                            )
-                    self._embed_retry_queue = still_queued
+                    await self._process_due_retries()
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
                     self.ctx.logger.error("embedding 重试循环异常: %s", e)
 
         self._retry_task = asyncio.create_task(loop())
+
+    async def _process_due_retries(self) -> None:
+        """处理一轮到期的重试队列条目（v1.12.0 从循环体抽出，测试可直接驱动）。"""
+        if not self._embed_retry_queue:
+            return
+        now = time.time()
+        due = [item for item in self._embed_retry_queue if now >= item["next_ts"]]
+        if not due:
+            return
+        interval = max(0.5, float(self.config.reader.embed_retry_interval)) * 60.0
+        still_queued: list[dict[str, Any]] = [
+            item for item in self._embed_retry_queue if now < item["next_ts"]
+        ]
+        for item in due:
+            item["attempts"] += 1
+            # max_retries 重试时实时读配置（长拥塞里热改立即生效）
+            max_retries = max(1, int(self.config.reader.embed_max_retries))
+            bundle_path = str(item.get("bundle_path") or item.get("tmp_path") or "")
+            if not bundle_path or not os.path.exists(bundle_path):
+                if item.get("degraded"):
+                    # v1.12.0：纯词法版本已在库里，重试包丢了只是不再补向量
+                    self.ctx.logger.warning(
+                        "文件 %s 的补向量重试包已丢失，保留关键词检索版本、不再补向量",
+                        item["name"],
+                    )
+                    self._discard_retry_bundle(item)
+                    continue
+                self.ctx.logger.error(
+                    "文件 %s 的重试包已丢失，放弃重试（请重新发送文件）", item["name"]
+                )
+                self._discard_retry_bundle(item)
+                await self._reply_error(
+                    item["stream_id"],
+                    f"⚠️ 文件「{item['name']}」的缓存已被系统清理，无法自动重试，麻烦重新发送一次文件。",
+                    reason="embed_retry_bundle_lost",
+                )
+                continue
+            prev_entry: Optional[Any] = None
+            try:
+                bundle = await asyncio.to_thread(self._read_retry_bundle, bundle_path)
+                chunks = [str(c) for c in bundle.get("chunks") or []]
+                source_chars = int(bundle.get("source_chars") or 0)
+                is_audio = bool(bundle.get("is_audio"))
+                is_video = bool(bundle.get("is_video"))
+                is_image = bool(bundle.get("is_image"))
+                await self._active_sem.acquire()
+                try:
+                    store_key = (item["session_id"], item["conversation_id"])
+                    vs = self._store.get_or_create(
+                        item["session_id"],
+                        item["conversation_id"],
+                        self._embed,
+                        self.config.reader.chunk_size,
+                        self.config.reader.chunk_overlap,
+                        self.config.reader.retrieve_top_k,
+                        chunk_merge=bool(fr_consts.CHUNK_MERGE_ENABLED),
+                        retrieve_use_matrix=bool(fr_consts.RETRIEVE_USE_MATRIX),
+                        lexical_max_tokens=int(fr_consts.LEXICAL_MAX_TOKENS),
+                        lexical_max_postings=int(fr_consts.LEXICAL_MAX_POSTINGS),
+                    )
+                    budget_mb = max(0, int(self.config.reader.data_budget_mb or 0))
+                    budget_bytes = budget_mb * 1024 * 1024 if budget_mb else None
+                    other_bytes = self._store.total_estimated_bytes(exclude=store_key)
+                    global_lex = max(0, int(fr_consts.LEXICAL_GLOBAL_MAX_TOKENS))
+                    per_lex = max(0, int(fr_consts.LEXICAL_MAX_TOKENS))
+                    if global_lex:
+                        remaining = max(
+                            0,
+                            global_lex - self._store.total_lexical_tokens(exclude=store_key),
+                        )
+                        lex_budget = min(per_lex, remaining) if per_lex else remaining
+                        lex_budget = max(1, lex_budget)
+                    else:
+                        lex_budget = per_lex
+                    if item.get("degraded"):
+                        prev_entry = vs.files.get(item["name"])
+                    entry = await vs.add_chunks(
+                        item["name"],
+                        chunks,
+                        source_chars=source_chars,
+                        is_audio=is_audio,
+                        is_video=is_video,
+                        is_image=is_image,
+                        budget_bytes=budget_bytes,
+                        other_bytes=other_bytes,
+                                    lexical_token_budget=lex_budget,
+                                    digest=str(item.get("sha256") or ""),
+                                    # v1.12.0：降级条目的补向量回填只在同名文件仍是这份内容时才替换，
+                                    # 防止旧重试包覆盖用户后来重发的新版文件
+                                    require_digest=(
+                                        str(item.get("sha256") or "") if item.get("degraded") else ""
+                                    ),
+                    )
+                finally:
+                    self._active_sem.release()
+            except EntrySuperseded as e:
+                self._discard_retry_bundle(item)
+                self.ctx.logger.info("文件 %s 放弃补向量：%s", item["name"], e)
+                continue
+            except MemoryBudgetExceeded as e:
+                self._discard_retry_bundle(item)
+                if item.get("degraded"):
+                    # v1.12.0：纯词法版本还在库里可用，只是加不进向量（预算不足）
+                    self.ctx.logger.warning(
+                        "文件 %s 补向量时数据预算不足（%s），保留关键词检索版本、不再补向量",
+                        item["name"],
+                        e,
+                    )
+                    continue
+                await self._reply_error(
+                    item["stream_id"],
+                    f"⚠️ 文件「{item['name']}」重试时数据预算仍不足：{e}。"
+                    "请先 /clear_file 或稍后重新发送。",
+                    reason="memory_full",
+                )
+                continue
+            except fr_audio.AudioUnsupportedError as e:
+                self.ctx.logger.warning("音频 %s 重试中被确定性拒绝，放弃: %s", item["name"], e)
+                self._discard_retry_bundle(item)
+                await self._reply_error(
+                    item["stream_id"], f"⚠️ {e}", reason="audio_rejected",
+                )
+                continue
+            except fr_video.VideoUnsupportedError as e:
+                self.ctx.logger.warning("视频 %s 重试中被确定性拒绝，放弃: %s", item["name"], e)
+                self._discard_retry_bundle(item)
+                await self._reply_error(
+                    item["stream_id"], f"⚠️ {e}", reason="video_rejected",
+                )
+                continue
+            except Exception as e:  # noqa: BLE001
+                if item["attempts"] >= max_retries:
+                    self._discard_retry_bundle(item)
+                    if item.get("degraded"):
+                        # v1.12.0：纯词法版本保留、文件仍可用；只是语义索引补建失败
+                        self.ctx.logger.warning(
+                            "文件 %s 补向量 %d 次仍未成功，保留关键词检索版本: %s",
+                            item["name"],
+                            item["attempts"],
+                            e,
+                        )
+                        await self._reply_error(
+                            item["stream_id"],
+                            f"⚠️ 文件「{item['name']}」的语义索引补建 {item['attempts']} 次仍未成功"
+                            "（嵌入模型持续无响应），已保留关键词检索版本，可直接提问；"
+                            "同义改写或概括类问法可能搜不到。",
+                            reason="embed_backfill_exhausted",
+                        )
+                        continue
+                    self.ctx.logger.error(
+                        "文件 %s 重试 %d 次仍失败，放弃: %s", item["name"], item["attempts"], e
+                    )
+                    await self._reply_error(
+                        item["stream_id"],
+                        f"⚠️ 文件「{item['name']}」自动重试 {item['attempts']} 次仍未入库"
+                        "（嵌入模型持续无响应），麻烦重新发送一次文件。",
+                        reason="embed_retries_exhausted",
+                    )
+                    continue
+                item["next_ts"] = time.time() + interval
+                still_queued.append(item)
+                self.ctx.logger.warning(
+                    "文件 %s 重试第 %d/%d 次失败，%.0f 分钟后再试: %s",
+                    item["name"],
+                    item["attempts"],
+                    max_retries,
+                    interval / 60.0,
+                    e,
+                )
+                continue
+            # 成功入库：释放重试包并走正常入库收尾
+            self._discard_retry_bundle(item)
+            self._reassert_vs(item["session_id"], item["conversation_id"], vs)
+            if item.get("degraded") and prev_entry is not None:
+                # 回填是「同名替换」生成的新 entry：把旧词法版本的概要、留存期与轮次接过来，
+                # 否则概要会被清空重生成、滑动续期也被重置
+                entry.summary = entry.summary or prev_entry.summary
+                entry.upload_time = prev_entry.upload_time
+                entry.last_used = prev_entry.last_used
+                entry.rounds = prev_entry.rounds
+            digest = str(item.get("sha256") or "")
+            if digest:
+                self._hash_index[(item["session_id"], item["conversation_id"], digest)] = item["name"]
+                self._prune_hash_index()
+            self._memo_invalidate_session(item["session_id"])
+            self._clear_notices(item["session_id"], item["name"])
+            if (
+                bool(self.config.reader.summary_enabled)
+                and entry.total_chars() > max(1, int(self.config.reader.direct_inject_max_chars))
+                and not entry.summary
+            ):
+                self._ensure_summary_async(entry, item["session_id"], item["conversation_id"])
+            # v1.13.0：补向量结果（含继承的元数据）落盘，重启后保留升级后的向量
+            await self._persist_session_async(item["session_id"], item["conversation_id"])
+            if item.get("degraded"):
+                self.ctx.logger.info(
+                    "补向量成功 %s：%d 块已升级为向量+词法检索（第 %d 次尝试，session=%s）",
+                    item["name"],
+                    len(entry.chunks),
+                    item["attempts"],
+                    item["session_id"],
+                )
+            else:
+                self.ctx.logger.info(
+                    "重试入库成功 %s：%d 块（第 %d 次尝试，session=%s）",
+                    item["name"],
+                    len(entry.chunks),
+                    item["attempts"],
+                    item["session_id"],
+                )
+            if not self.config.reader.silent_success:
+                done_text = (
+                    "已补建语义索引，升级为语义+关键词检索"
+                    if item.get("degraded")
+                    else "已重试入库成功"
+                )
+                await self._reply(
+                    item["stream_id"],
+                    f"📄 文件「{item['name']}」{done_text}，切成 {len(entry.chunks)} 块。现在可以直接问我内容了。",
+                )
+        self._embed_retry_queue = still_queued
 
 
 # ================================================================ WebUI 显示层补丁
@@ -5554,9 +6042,22 @@ _WEBUI_SECTION_TITLES: dict = {}
 #: v1.8.0 起带 section 维度：model 在 [audio] 叫「音频理解模型」、在 [video] 叫
 #: 「视频理解模型」，旧的扁平键会把视频节的 model 标成音频（显示层 bug）。
 _WEBUI_LABEL_OVERRIDES: dict = {
+    # v2.0.0：可见 42 项全部配短中文显示名（WebUI 不再出现英文键名）
+    ("plugin", "enabled"): "启用插件",
+    ("reader", "max_file_size"): "单文件大小上限（MB）",
+    ("reader", "data_budget_mb"): "内存数据预算（MB）",
+    ("reader", "persist_disk_budget_mb"): "落盘磁盘上限（MB）",
+    ("reader", "file_retention_time"): "文件保留时间（分钟）",
+    ("reader", "embed_mode"): "向量模型模式（auto/off）",
+    ("reader", "enable_group"): "处理群聊文件",
+    ("reader", "silent_errors"): "失败时静默（不刷群）",
+    ("reader", "summary_enabled"): "启用大文件概要",
+    ("reader", "tokenizer"): "分词器（bigram/jieba）",
+    ("napcat", "enabled"): "启用 NapCat 兜底",
     ("napcat", "http_url"): "HTTP 服务地址",
-    ("napcat", "access_token"): "HTTP Token",
-    ("napcat", "cache_dir"): "文件缓存目录",
+    ("napcat", "access_token"): "HTTP 访问令牌（Token）",
+    ("snowluma", "enabled"): "启用适配器取文件",
+    ("audio", "enabled"): "启用音频理解",
     ("audio", "base_url"): "模型接口地址",
     ("audio", "api_key"): "模型 API 密钥",
     ("audio", "model"): "音频理解模型",
@@ -5564,15 +6065,47 @@ _WEBUI_LABEL_OVERRIDES: dict = {
     ("audio", "max_file_mb"): "大小上限（MB）",
     ("audio", "max_output_tokens"): "输出长度上限",
     ("audio", "request_timeout"): "请求超时（秒）",
+    ("video", "enabled"): "启用视频理解",
     ("video", "base_url"): "模型接口地址",
     ("video", "api_key"): "方舟 API 密钥",
     ("video", "model"): "视频理解模型",
-    ("video", "max_duration_seconds"): "时长上限（秒）",
     ("video", "max_file_mb"): "大小上限（MB）",
-    ("video", "max_output_tokens"): "输出长度上限",
-    ("video", "request_timeout"): "请求超时（秒）",
+    ("video", "max_duration_seconds"): "时长上限（秒）",
     ("video", "fps"): "抽帧帧率",
     ("video", "daily_budget"): "每日理解数上限",
+    ("video", "max_output_tokens"): "输出长度上限",
+    ("video", "request_timeout"): "请求超时（秒）",
+    ("image", "enabled"): "启用图片理解",
+    ("image", "task_name"): "视觉模型任务名",
+    ("image", "max_images_per_file"): "单文件最多识别图片数",
+    ("image", "max_image_mb"): "单张图片大小上限（MB）",
+    ("image", "max_media_total_mb"): "单文件图片总量上限（MB）",
+    ("image", "daily_budget"): "每日图片识别上限",
+    ("image", "max_output_tokens"): "图片描述输出上限",
+    ("image", "request_timeout"): "图片识别超时（秒）",
+    ("image", "inject_images_max_chars"): "图片描述字符上限",
+    ("image", "compress_enabled"): "送模型前压缩图片",
+}
+
+#: v2.0.0：隐藏保留字段（模型保留、config.toml 手写仍可覆盖，WebUI 不渲染）
+#: 39 项：安全/网络与适配器差异、行为开关、容量与调优、保留期细节
+_WEBUI_HIDDEN_FIELDS: dict = {
+    "reader": frozenset({
+        "file_max_rounds", "file_absolute_ttl", "announce_in_group", "notify_when_ready",
+        "download_url_policy", "download_allowed_hosts", "download_max_redirects",
+        "download_allow_private_hosts", "download_ca_bundle",
+        "silent_success", "embed_max_retries", "direct_inject_max_chars",
+        "hybrid_retrieve_enabled", "active_file_limit", "pending_file_limit",
+        "retry_disk_budget_mb", "max_uncompressed_mb", "parsed_text_max_chars",
+        "chunk_size", "chunk_overlap", "pdf_max_pages", "retrieve_top_k",
+        "retrieve_min_score", "retrieve_min_ratio", "query_rewrite_enabled",
+        "inject_memo_enabled", "embed_retry_interval", "embed_batch_size",
+        "embed_concurrency", "query_embed_timeout", "summary_max_chars",
+    }),
+    "napcat": frozenset({"timeout", "cache_dir"}),
+    "snowluma": frozenset({
+        "private_file_url_api", "group_file_url_api", "trust_adapter_urls", "msg_backtrack_api",
+    }),
 }
 
 
@@ -5628,6 +6161,8 @@ def _apply_webui_display_polish(schema: dict) -> dict:
                 continue
             if fname == "config_version":
                 field["hidden"] = True  # 插件自维护字段：可视化模式不渲染，源代码模式仍可见
+            if fname in _WEBUI_HIDDEN_FIELDS.get(name, frozenset()):
+                field["hidden"] = True  # v2.0.0：冷门项藏进 config.toml，仍可手写覆盖
             if not field.get("hint") and field.get("description"):
                 field["hint"] = field["description"]
             label = field.get("label")
