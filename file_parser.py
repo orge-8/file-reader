@@ -91,6 +91,43 @@ def set_parse_limits(
     _MAX_TEXT_CHARS = max(0, int(max_text_chars or 0))
 
 
+#: v2.0.1：流式读取 ZIP 成员的分块大小与硬顶缺省。
+#: 不依赖 ZIP 头声明的 file_size（畸形包可以谎报成 1KB 却解压出 500MB）：
+#: 每次只向 ZipExtFile 要一个 chunk，边读边累加，超限立刻停手。
+_ZIP_STREAM_CHUNK = 64 * 1024
+#: 媒体流式读取的兜底硬顶（字节）：仅在 sink.limit_bytes=0（配置不限）时生效，
+#: 防止「把总量闸门关掉」后旧式 fh.read() 的无上限内存占用重演。
+_MEDIA_STREAM_HARD_CAP_BYTES = 500 * 1024 * 1024
+
+
+class _ZipStreamLimitExceeded(Exception):
+    """流式读取 ZIP 成员时超过字节上限（v2.0.1）。"""
+
+    def __init__(self, actual: int) -> None:
+        super().__init__(f"stream limit exceeded: {actual}")
+        self.actual = actual
+
+
+def _read_zip_member_bounded(fh: Any, limit: Optional[int]) -> bytes:
+    """分块读 zip 成员，并把累计字节实时卡在 limit 以内（v2.0.1）。
+
+    `limit` 为 `None` 表示不限制（调用方负责兜底硬顶）；`0` 表示**一个字节都不许读**
+    （预算刚好用满）。超限时抛 `_ZipStreamLimitExceeded`，已读到的字节不返回——防止
+    调用方把半截内容当成完整成员。
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = fh.read(_ZIP_STREAM_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if limit is not None and total > limit:
+            raise _ZipStreamLimitExceeded(total)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class _ZipBudget:
     """ZIP 实际读取成员的累计预算；只统计被读取的正文/XML，不计图片等媒体。"""
 
@@ -107,7 +144,18 @@ class _ZipBudget:
                 f"{self.label} 成员 {name} 解压后约 {declared / 1024 / 1024:.1f}MB，"
                 f"超过上限 {self.limit / 1024 / 1024:.0f}MB（reader.max_uncompressed_mb）"
             )
-        data = zf.read(name)
+        # v2.0.1：声明大小只做「明显超标」的快速拒绝，不能作为唯一防线——
+        # 畸形包可以把头部 file_size 写成 1KB 却解压出几百 MB。真正兜底的是
+        # 分块读取 + 实时累计（与 _read_gz 同一套口径）。
+        remaining = (self.limit - self.used) if self.limit else None
+        with zf.open(name) as fh:
+            try:
+                data = _read_zip_member_bounded(fh, remaining)
+            except _ZipStreamLimitExceeded:
+                raise RuntimeError(
+                    f"{self.label} 实际读取成员累计超过上限 {self.limit} 字节"
+                    "（reader.max_uncompressed_mb）"
+                ) from None
         if self.limit and self.used + len(data) > self.limit:
             raise RuntimeError(
                 f"{self.label} 实际读取成员累计 {self.used + len(data)} 字节，"
@@ -287,6 +335,42 @@ def _media_sink() -> Optional[MediaCollector]:
     return _MEDIA_PRESENT.get()
 
 
+def _media_read_budget(sink: Any) -> int:
+    """单张媒体流式读取可用字节数（v2.0.1）。
+
+    有总量预算时 = 剩余预算（sink.limit_bytes - used_bytes）；
+    配成 0（不限）时退回 `_MEDIA_STREAM_HARD_CAP_BYTES` 硬顶，
+    绝不让「关了闸门」变成无上限内存读取。
+    """
+    if sink.limit_bytes:
+        return max(0, int(sink.limit_bytes) - int(sink.used_bytes))
+    return _MEDIA_STREAM_HARD_CAP_BYTES
+
+
+def _read_zip_media_member(zf: Any, name: str, sink: Any) -> tuple[bytes, str]:
+    """流式读取 zip 成员作为媒体（v2.0.1）：返回 (bytes, 失败原因)。
+
+    与旧版 `fh.read()` 的差别：不信任 ZIP 头的 file_size，按剩余预算分块读、
+    实时累加；超限立刻停手并返回原因（调用方记入 sink.skipped），不把半截图塞进收集器。
+    """
+    budget = _media_read_budget(sink)
+    with zf.open(name) as fh:
+        try:
+            data = _read_zip_member_bounded(fh, budget)
+        except _ZipStreamLimitExceeded:
+            # 原因说明「实际解压超过剩余预算/硬顶」：头部声明可能造假，必须按实际字节说话
+            if sink.limit_bytes:
+                return b"", (
+                    f"实际解压后超过剩余媒体预算 {sink.limit_bytes / 1024 / 1024:.0f}MB"
+                    "（ZIP 头声明大小与实际不符）"
+                )
+            return b"", (
+                f"实际解压后超过兜底硬顶 {_MEDIA_STREAM_HARD_CAP_BYTES / 1024 / 1024:.0f}MB"
+                "（media_total_budget=0 不限，仍受此硬顶约束）"
+            )
+    return data, ""
+
+
 def _collect_media_from_zip(
     zf: Any, names: list[str], kind: str, budget_label: str
 ) -> None:
@@ -294,6 +378,7 @@ def _collect_media_from_zip(
 
     图片**按需逐个解压**：用 `zf.open` 流式读到内存后立即交给收集器，
     不在内存里同时持有全部图片。媒体总量由 `MediaCollector.limit_bytes` 控。
+    v2.0.1：流式分块读取（`_read_zip_media_member`），声明大小只做快速预检。
     """
     sink = _media_sink()
     if sink is None:
@@ -317,10 +402,12 @@ def _collect_media_from_zip(
             )
             continue
         try:
-            with zf.open(name) as fh:
-                data = fh.read()
+            data, reason = _read_zip_media_member(zf, name, sink)
         except (zipfile.BadZipFile, KeyError, OSError) as e:
             sink.skipped.append((name, f"读取失败：{type(e).__name__}"))
+            continue
+        if reason:
+            sink.skipped.append((name, reason))
             continue
         sink.add(data, ext, name)
 
@@ -965,10 +1052,16 @@ def _read_zip(path: str) -> str:
                     skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
                     continue
                 try:
-                    with zf.open(name) as fh:
-                        data = fh.read()
+                    data, reason = _read_zip_media_member(zf, name, sink)
                 except (zipfile.BadZipFile, KeyError, OSError) as e:
                     sink.skipped.append((name, f"读取失败：{type(e).__name__}"))
+                    key = "图片读取失败"
+                    skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
+                    continue
+                if reason:
+                    sink.skipped.append((name, reason))
+                    key = "图片（超媒体预算）"
+                    skipped_kinds[key] = skipped_kinds.get(key, 0) + 1
                     continue
                 if sink.add(data, ext, name):
                     image_ok += 1
@@ -1198,7 +1291,14 @@ def detect_format(path: str) -> tuple[str, str]:
                 if "mimetype" in names:
                     info = zf.getinfo("mimetype")
                     if int(getattr(info, "file_size", 0) or 0) <= 1024:
-                        mime = zf.read("mimetype").decode("ascii", errors="ignore").strip()
+                        # v2.0.1：同样不信头部声明大小，流式读且硬卡 1KB
+                        try:
+                            with zf.open("mimetype") as mf:
+                                mime = _read_zip_member_bounded(mf, 1024).decode(
+                                    "ascii", errors="ignore"
+                                ).strip()
+                        except (_ZipStreamLimitExceeded, zipfile.BadZipFile, OSError):
+                            mime = ""
                     else:
                         mime = ""
                     mapping = {

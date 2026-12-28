@@ -1168,14 +1168,37 @@ async def _test_plugin_hooks() -> None:
     assert "这是 A 会话的文件内容" not in res_host_b.get("content", ""), (
         "注入 stream_id=B 时不得串到 A 会话"
     )
-    # 模型显式传的 session_id 优先于宿主注入值（显式意图不被覆盖）
-    res_explicit_wins = await plugin.search_file(
-        query="A 会话的文件", session_id="inject-session", stream_id="priv-session-b"
+    # v2.0.1（安全审计）：宿主注入的 stream_id 是权威会话，模型传入的 session_id
+    # 必须被忽略——旧版「显式意图优先」会让模型跨会话读取其他私聊/群文件。
+    res_runtime_wins = await plugin.search_file(
+        query="隐私内容", session_id="inject-session", stream_id="priv-session-b"
     )
-    assert "这是 A 会话的文件内容" in res_explicit_wins.get("content", ""), (
-        f"显式 session_id 应优先: {res_explicit_wins}"
+    assert "B 会话独有的隐私内容" in res_runtime_wins.get("content", ""), (
+        f"宿主注入 stream_id 应强制生效: {res_runtime_wins}"
     )
-    print("[PASS] search_file 接住宿主注入的 stream_id（显式 session_id 优先，不串会话）")
+    assert "这是 A 会话的文件内容" not in res_runtime_wins.get("content", ""), (
+        f"模型传入的 session_id 不得覆盖宿主注入的当前会话: {res_runtime_wins}"
+    )
+    # 宿主注入的会话没有文件、模型却硬传了另一个有文件的会话 → 仍只认宿主当前会话，不得跨会话命中
+    plugin._store.drop("priv-session-b")
+    res_no_cross = await plugin.search_file(
+        query="隐私内容", session_id="inject-session", stream_id="priv-session-b"
+    )
+    assert "这是 A 会话的文件内容" not in res_no_cross.get("content", ""), (
+        f"当前会话无文件时也不得按模型传入的 session_id 回退到别会话: {res_no_cross}"
+    )
+    # 还原 priv-session-b 供后续 2b 不受影响（2a6b 已清场前还有依赖）
+    vs_priv_b_again = plugin._store.get_or_create(
+        "priv-session-b", "priv-session-b", plugin._embed,
+        plugin.config.reader.chunk_size, plugin.config.reader.chunk_overlap,
+        plugin.config.reader.retrieve_top_k,
+    )
+    vs_priv_b_again.files["B会话文件.txt"] = _FE2(
+        file_name="B会话文件.txt",
+        chunks=["这是 B 会话独有的隐私内容，绝不能出现在别的会话里。"],
+        vectors=[],
+    )
+    print("[PASS] search_file 接住宿主注入的 stream_id（runtime_sid 强制优先，模型 session_id 被忽略）")
 
     # 清场：不影响后续用例
     plugin._store.drop("priv-session-b")

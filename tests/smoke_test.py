@@ -317,6 +317,36 @@ def check_command_patterns() -> list[str]:
     for ordinary in ("你好呀", "/help", "文件状态是什么", "今天天气不错"):
         if re.fullmatch(status.command_pattern, ordinary):
             failures.append(f"cmd_status 误匹配普通文本 {ordinary!r}")
+
+    # v2.0.1（安全审计）：两条管理命令必须声明 permission=operator（宿主默认 public）。
+    # 少了这一层，普通群成员/私聊用户就能看跨会话的检索提问、上传文件名、PID、NapCat 地址，
+    # 或一键全局关掉 BM25。注释里写清楚原因，防止后续重构把 permission 丢掉。
+    for method_name in ("cmd_status", "cmd_bm25"):
+        info = getattr(
+            getattr(module.FileReaderPlugin, method_name, None),
+            "__maibot_component_info__",
+            None,
+        )
+        if info is None:
+            failures.append(f"找不到命令元数据 {method_name}")
+            continue
+        meta = dict(info.metadata or {})
+        if meta.get("permission") != "operator":
+            failures.append(
+                f"{method_name} 必须声明 permission=operator（v2.0.1 安全审计），实际 metadata={meta}"
+            )
+    # search_file 参数表不得暴露 session_id（防模型覆盖宿主注入会话）
+    tool_info = getattr(
+        getattr(module.FileReaderPlugin, "search_file", None),
+        "__maibot_component_info__",
+        None,
+    )
+    if tool_info is not None:
+        param_names = [getattr(p, "name", None) for p in (tool_info.parameters or [])]
+        if "session_id" in param_names:
+            failures.append(
+                f"search_file 参数表不得暴露 session_id（v2.0.1 安全审计），实际 {param_names}"
+            )
     return failures
 
 

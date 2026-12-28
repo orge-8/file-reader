@@ -379,7 +379,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="2.0.0", description="配置版本（v2.0.0：配置简化——删掉 26 个纯调优/废弃键（值固定到 fr_consts.py 常量），39 个冷门键改为隐藏保留（config.toml 手写仍可覆盖），可见 42 项全部配中文显示名；旧 config.toml 里残留的已删键会被忽略并在启动/热重载日志打一行中文警告。v1.13.0：新增 [reader].persist_disk_budget_mb（默认 256MB，0=不限）与会话库持久化——重启后文件仍可读（落盘 chunks+向量+元数据，启动时按保留期过滤与内存预算从最近使用开始装入，磁盘超限按 LRU 淘汰会话；向量维度与当前模型不一致时丢旧向量并后台重算）；存量 config.toml 不含新键需 WebUI 保存一次或删掉重新生成。v1.12.1：保留期默认值放宽——file_retention_time 60→1440（24 小时）、file_max_rounds 20→500、file_absolute_ttl 720→0（不限绝对寿命），data_budget_mb 保持 192；存量 config.toml 里的旧值不会自动跟随。v1.12.0：新增 [reader].embed_mode（auto/off，默认 auto），控制是否依赖向量模型；存量 config.toml 不含新键，旧实例按 auto 行为不变，需要纯词法模式时在 WebUI 保存一次或删除后重新生成。tests/test_video_message.py::test_config_defaults_v191 强制与 manifest 同步。v1.11.5：无新增配置键，仅版本标记与 manifest 同步。补无扩展名纯文本嗅探（UTF-8/GBK）、超 parsed_text_max_chars 改为截断并明说。v1.11.4：补 RAR/7z/bzip2/xz 魔数辨识给准确原因、失败通知补事实澄清并留投递日志。v1.11.3：修复占位名「附件」互相覆盖丢内容、扫描件 PDF 渲染前按图片上限截断并如实报告页数。v1.11.2：修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group 与 [reader].notify_when_ready。v1.10.0：新增 [image] 整节与 [reader].tokenizer。v1.9.1 补 [snowluma].msg_backtrack_api。不升版这些键不会出现在已部署实例的 config.toml 里）")
+    config_version: str = Field(default="2.0.1", description="配置版本（v2.0.1：无新增配置键，仅版本标记与 manifest 同步——安全审计整改：search_file 移除 session_id 参数并在宿主注入会话时强制以 runtime_sid 为准、/file_status 与 /file_bm25 加 permission=operator、ZIP 成员改流式分块读取（正文预算与媒体预算均按实际字节实时拦截，媒体不限时保留 500MB 硬顶）。v2.0.0：配置简化——删掉 26 个纯调优/废弃键（值固定到 fr_consts.py 常量），39 个冷门键改为隐藏保留（config.toml 手写仍可覆盖），可见 42 项全部配中文显示名；旧 config.toml 里残留的已删键会被忽略并在启动/热重载日志打一行中文警告。v1.13.0：新增 [reader].persist_disk_budget_mb（默认 256MB，0=不限）与会话库持久化——重启后文件仍可读（落盘 chunks+向量+元数据，启动时按保留期过滤与内存预算从最近使用开始装入，磁盘超限按 LRU 淘汰会话；向量维度与当前模型不一致时丢旧向量并后台重算）；存量 config.toml 不含新键需 WebUI 保存一次或删掉重新生成。v1.12.1：保留期默认值放宽——file_retention_time 60→1440（24 小时）、file_max_rounds 20→500、file_absolute_ttl 720→0（不限绝对寿命），data_budget_mb 保持 192；存量 config.toml 里的旧值不会自动跟随。v1.12.0：新增 [reader].embed_mode（auto/off，默认 auto），控制是否依赖向量模型；存量 config.toml 不含新键，旧实例按 auto 行为不变，需要纯词法模式时在 WebUI 保存一次或删除后重新生成。tests/test_video_message.py::test_config_defaults_v191 强制与 manifest 同步。v1.11.5：无新增配置键，仅版本标记与 manifest 同步。补无扩展名纯文本嗅探（UTF-8/GBK）、超 parsed_text_max_chars 改为截断并明说。v1.11.4：补 RAR/7z/bzip2/xz 魔数辨识给准确原因、失败通知补事实澄清并留投递日志。v1.11.3：修复占位名「附件」互相覆盖丢内容、扫描件 PDF 渲染前按图片上限截断并如实报告页数。v1.11.2：修复检索 query 被宿主 `<message …>` 头污染、文件占位文本轮次改注入文件概览。v1.11.1：修复概要 max_tokens 被思考吃光、唤醒轮改注入文件概览。v1.11.0：新增 [reader].announce_in_group 与 [reader].notify_when_ready。v1.10.0：新增 [image] 整节与 [reader].tokenizer。v1.9.1 补 [snowluma].msg_backtrack_api。不升版这些键不会出现在已部署实例的 config.toml 里）")
 
 
 class ReaderConfig(PluginConfigBase):
@@ -4865,7 +4865,7 @@ class FileReaderPlugin(MaiBotPlugin):
         await self._reply(str(kwargs.get("stream_id", "") or ""), text)
         return True, text, 2 if removed else 0
 
-    @Command("file_status", description="查看文件读取插件状态", pattern=r"^\s*[/／]\s*(?:file_status|文件状态|文件读取状态)\s*$")
+    @Command("file_status", description="查看文件读取插件状态（仅管理员）", pattern=r"^\s*[/／]\s*(?:file_status|文件状态|文件读取状态)\s*$", permission="operator")
     async def cmd_status(self, **kwargs: Any) -> tuple[bool, str, int]:
         """状态命令：库规模 / 嵌入模型可用性 / 关键配置。"""
         total_files = sum(len(vs.files) for vs in self._store._sessions.values())
@@ -5026,8 +5026,9 @@ class FileReaderPlugin(MaiBotPlugin):
 
     @Command(
         "file_bm25",
-        description="运行期开关 BM25 词法检索（v1.3.0 回滚开关）：体感变差时可立即退回纯向量，无需改配置文件",
+        description="运行期开关 BM25 词法检索（仅管理员；v1.3.0 回滚开关）：体感变差时可立即退回纯向量，无需改配置文件",
         pattern=r"^\s*[/／]\s*(?:file_bm25|词法检索|混合检索)\s*(?P<state>on|off|开|关|status|状态)?\s*$",
+        permission="operator",
     )
     async def cmd_bm25(self, **kwargs: Any) -> tuple[bool, str, int]:
         """BM25 运行期开关。
@@ -5167,9 +5168,9 @@ class FileReaderPlugin(MaiBotPlugin):
     @Tool(
         "search_file",
         description=(
-            "在当前会话已上传的文件中检索与问题相关的片段。"
+            "当前会话已上传的文件中检索与问题相关的片段。"
             "当用户上传过文件（PDF/Word/Excel/PPT/代码等）或询问文件内容时调用。"
-            "会话归属由宿主自动带入，正常情况下**不需要**传 session_id。"
+            "会话归属由宿主自动带入，本工具**只看当前会话**，不接受模型指定其他会话。"
             # v1.11.0：群聊里文件不一定是发给 bot 的，本插件没有相关性闸门
             # （enable_group 只管「读不读」，不管「是否为你而读」），只能靠这段提示收口。
             "群聊里文件不一定是发给你的：与当前对话无关时不必主动检索。"
@@ -5194,12 +5195,13 @@ class FileReaderPlugin(MaiBotPlugin):
                 description="要在文件中检索的问题或关键词",
                 required=True,
             ),
-            ToolParameterInfo(
-                name="session_id",
-                param_type=ToolParamType.STRING,
-                description="通常留空（宿主会自动带入当前会话）。仅在需要显式指定其他会话时填写",
-                required=False,
-            ),
+            # v2.0.1（安全审计）：移除对外暴露的 session_id 参数。
+            # 旧版声明了它、且逻辑是 `explicit_sid or runtime_sid`——宿主注入的
+            # 当前会话 stream_id/chat_id 会被模型传入的 session_id 覆盖，配合重启
+            # 持久化与 24 小时保留期即可跨会话读私聊/群文件。现在参数表里不再有
+            # session_id，宿主会按 schema 过滤未声明参数（tooling.py:540）；方法签名
+            # 保留 session_id 形参只为兼容直调测试/旧宿主，且**仅在 runtime_sid 为空时**
+            # 才作为兜底，宿主一旦给了当前会话就只认 runtime_sid。
         ],
     )
     async def search_file(self, query: str, session_id: str = "", **kwargs: Any) -> dict[str, str]:
@@ -5215,16 +5217,39 @@ class FileReaderPlugin(MaiBotPlugin):
         del kwargs
         if not query.strip():
             return {"content": "请提供要检索的问题。"}
+        # v2.0.1（安全审计修复）：宿主已注入当前会话时**强制以 runtime_sid 为准**，
+        # 模型传入的 session_id 一律忽略（防跨会话读取）。仅当宿主未提供
+        # runtime_sid（直调测试/旧宿主）时才允许用 session_id 定位。
         explicit_sid = str(session_id or "").strip()
-        vs, resolved_sid = self._resolve_tool_session(explicit_sid or runtime_sid)
+        if runtime_sid:
+            target_sid = runtime_sid
+        else:
+            target_sid = explicit_sid
+        if runtime_sid and explicit_sid and explicit_sid != runtime_sid:
+            self.ctx.logger.warning(
+                "search_file 忽略模型传入的 session_id=%s：宿主已注入当前会话 %s，按会话隔离只查当前会话",
+                explicit_sid, runtime_sid,
+            )
+        vs, resolved_sid = self._resolve_tool_session(target_sid)
         if vs is None or not vs.files:
             # v1.2.1：区分「确实没有文件」与「有文件但拒绝跨会话兜底」，
-            # 给 LLM 可执行的指引（补传 session_id），而不是含糊的"没有文件"。
+            # 给 LLM 可执行的指引，而不是含糊的"没有文件"。
             if self._has_any_file_session():
-                if explicit_sid or runtime_sid:
+                if runtime_sid:
+                    # v2.0.1：宿主已注入当前会话——只查当前会话，文案不再引导模型
+                    # 「补传 session_id」（该参数已从工具声明中移除，宿主会过滤掉）。
                     return {
                         "content": (
-                            f"会话 {explicit_sid or runtime_sid} 下没有已入库的文件。"
+                            f"当前会话 {runtime_sid} 下没有已入库的文件。"
+                            "本工具只查当前会话，其他会话存有的文件出于会话隔离不会返回；"
+                            "如当前会话确实刚上传过文件，可能仍在解析，请稍后再试。"
+                        )
+                    }
+                if explicit_sid:
+                    # 无宿主上下文（直调/旧宿主）时 session_id 仍作兜底，保留旧指引
+                    return {
+                        "content": (
+                            f"会话 {explicit_sid} 下没有已入库的文件。"
                             "其他会话存有的文件出于会话隔离不会返回；"
                             "如需检索当前会话的文件，请确认 session_id 是否正确后重试。"
                         )
@@ -5232,9 +5257,8 @@ class FileReaderPlugin(MaiBotPlugin):
                 return {
                     "content": (
                         "无法确定要检索哪个会话：本插件有多个会话存有已入库文件，"
-                        "而本次调用未提供 session_id。为避免把其他会话的文件内容错误地"
-                        "带入当前对话，本次不做自动定位；请带上当前会话的 session_id "
-                        "重新调用 search_file。"
+                        "而本次调用未带当前会话标识。为避免把其他会话的文件内容错误地"
+                        "带入当前对话，本次不做自动定位；请在当前会话中重新调用 search_file。"
                     )
                 }
             return {"content": "当前会话还没有已入库的文件，请先上传文件。"}

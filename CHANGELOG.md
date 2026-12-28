@@ -8,6 +8,7 @@ README 只保留「原理 / 安装 / 配置 / 命令 / 安全策略 / 常见问�
 
 | 版本 | 日期 | 主题 |
 |---|---|---|
+| v2.0.1 | 2026-12-28 | **安全审计整改**（插件中心对 2.0.0 四条意见）：`search_file` 移除 `session_id` 参数 + 宿主注入会话时强制以 `runtime_sid` 为准（堵跨会话读取）；`/file_status`、`/file_bm25` 补 `permission="operator"`；ZIP 成员解压改 64KB 分块流式读 + 实时累计字节上限（正文预算与媒体预算都按实际字节拦，`media_total_budget=0` 时保留 500MB 硬顶） |
 | v2.0.0 | 2026-12-26 | **配置简化**：107 项 → 可见 42（全配中文显示名）/ 隐藏保留 39（config.toml 仍可覆盖）/ 删除 26（固定为 `fr_consts.py` 常量，旧键启动打一行中文警告）；用户圈回可见 16 项（tokenizer、audio 全部 8 项、video 全部 10 项、image 部分闸门/输出项） |
 | v1.13.0 | 2026-12-25 | 会话文件库持久化：**重启后文件仍可读**——每会话落盘 chunks+向量+元数据（`<data_dir>/file_reader/persist/`），启动同步恢复（保留期过滤 + `data_budget_mb` 内从最近使用装入）；新增 `reader.persist_disk_budget_mb`（默认 256MB，超限 LRU 淘汰最久未用会话）；嵌入模型维度变化丢旧向量并后台重算 |
 | v1.12.1 | 2026-12-25 | 放宽文件保留期默认值：`file_retention_time` 60→1440 分钟（24 小时滑动续期）、`file_max_rounds` 20→500、`file_absolute_ttl` 720→0（不限绝对寿命）；`data_budget_mb` 保持 192 不变。存量实例 config.toml 里的旧值不会自动跟随 |
@@ -65,6 +66,74 @@ README 只保留「原理 / 安装 / 配置 / 命令 / 安全策略 / 常见问�
 | v1.0.1 | 2026-09-02 |  |
 
 ---
+
+## v2.0.1（2026-12-28）插件中心安全审计整改：跨会话读取 / 命令权限 / ZIP 流式限长
+
+**背景**：插件中心对 `2.0.0` 的完整源码安全审计提出四条（详见 `docs/decisions-security-review-v201.md`，
+该文件按 2026-12-20 约定只留本地不推远端）。四条经核实全部属实，逐条修复如下。**无新增配置键**，
+版本号仅作标记与审核对齐。
+
+**① `search_file` 跨会话读取（审计第 1 条，最严重）**
+
+- 旧：`@Tool` 参数表里暴露 `session_id`，逻辑是 `explicit_sid or runtime_sid`——宿主已注入当前会话
+  `stream_id`/`chat_id` 时，模型传入的 `session_id` 仍能把它覆盖；配合 v1.13.0 重启持久化与 v1.12.1
+  的 24h / 500 轮保留期，提示词注入即可读其他私聊/群聊已上传文件。
+- 改 **A 双保险**（两层都上）：
+  - 参数表：`@Tool("search_file", parameters=[...])` **删除 `session_id`**，只留 `query`。宿主 Host 1.4.3+
+    `filter_tool_arguments`（1.5.0 `tooling.py:540`）与 `maisaka/tool_arguments.py` 会按 schema 过滤未声明
+    参数，模型再也传不进来。工具描述改为「会话归属由宿主自动带入，本工具**只看当前会话**」。
+  - 代码：方法签名保留 `session_id: str = ""` 仅为兼容直调测试/旧宿主，逻辑改为
+    `runtime_sid` 非空 → **强制只认 `runtime_sid`**；`runtime_sid` 为空（无宿主上下文）才用 `session_id` 兜底。
+    模型传了与宿主不同的 `session_id` 时打一条 `WARNING`（`search_file 忽略模型传入的 session_id=…`）留审计痕迹，
+    相同则不告警。
+  - 未命中文案分三支：宿主已注入 → 「当前会话 X 下没有已入库的文件…本工具只查当前会话」
+    （不再引导模型补传 `session_id`，该参数已不存在）；无宿主但显式 sid → 保留旧指引；两者皆无 → 拒兜底。
+
+**② `/file_status` 缺权限（审计第 2 条）**
+
+- 旧：`@Command("file_status", ...)` 未声明 `permission`，宿主 `component_query.py:127` 默认按 `public` 放行，
+  任意普通成员可看到**其他会话**的最近检索提问原文、最近上传文件名与大小、全部会话解析中/重试队列文件名，
+  以及进程 PID 与 NapCat HTTP 地址。
+- 改：`permission="operator"`，描述加「（仅管理员）」。
+
+**③ `/file_bm25` 缺权限（审计第 3 条）**
+
+- 旧：同为 `public`，任意用户可全局关闭所有会话的 BM25 并清空注入缓存；`embed_mode=off` 纯词法模式下等于全站检索失效。
+- 改：`permission="operator"`，描述加「（仅管理员；v1.3.0 回滚开关）」。
+
+**④（加固）ZIP 解压流式限长（审计第 4 条）**
+
+- 旧：`_ZipBudget.read`、`_collect_media_from_zip`、`_read_zip` 图片分支检查头部声明 `file_size` 后直接
+  `zf.read(name)` / `fh.read()`，伪造头部即可绕过预算。**实测 Python 3.13**：`ZipExtFile._read1` 对
+  `ZIP_STORED` 成员会先把整份压缩数据读进内存再按声明大小截断——声明 1KB 挡不住内存先花出去，随后才报
+  `BadZipFile: Bad CRC-32`。
+- 改（`file_parser.py`）：
+  - 新增 `_ZIP_STREAM_CHUNK = 64KB`、`_MEDIA_STREAM_HARD_CAP_BYTES = 500MB`、`_ZipStreamLimitExceeded`、
+    `_read_zip_member_bounded(fh, limit)`（`limit=None` 不限、`0` 表示一字节都不许读）、
+    `_media_read_budget(sink)`、`_read_zip_media_member(zf, name, sink) -> (bytes, reason)`。
+  - `_ZipBudget.read`：声明大小只做「明显超标」快速拒，真正防线是分块读 + 实时累计剩余预算，超限抛
+    `RuntimeError`（文案含「实际读取成员累计超过上限…（reader.max_uncompressed_mb）」）。
+  - `_collect_media_from_zip` 与 `_read_zip` 图片分支改走 `_read_zip_media_member`。按用户裁决 **A**：超预算的
+    **那一张跳过并记原因**，其余图片与文档继续读（原因进 `MediaCollector.skipped`，`/file_status` 的跳过原因可见）；
+    `limit_bytes=0`（人工关掉总量闸门）时退回 500MB 兜底硬顶，绝不无上限读。`_read_zip` 的 `skipped_kinds` 细分
+    「图片读取失败」/「图片（超媒体预算）」。
+  - `detect_format` 的 `mimetype` 分支同样流式读并硬卡 1KB，异常退化为按普通 zip 识别。
+
+**测试与验证**
+
+- 新增 `tests/test_v201_security_review.py` 17 项（参数表/描述、`runtime_sid` 与 `chat_id` 均压过模型 sid 且留告警、
+  同一会话不告警、无宿主兜底与不泄露、两条命令 `permission` 元数据、`/clear_file` 现状写死、
+  流式限长的 0/None/超 1 字节/分块粒度、谎报头被拒且不计入 `used`、跨成员累计、媒体跳过单张留其余、
+  `limit_bytes=0` 走硬顶、`_read_zip` 图片分支计数、坏 CRC 不拖垮正文、谎报 `mimetype` 嗅探不崩、版本同步）。
+- `test_file_reader.py` 2a4b 段改写：模型 `session_id="inject-session"` + 宿主 `stream_id="priv-session-b"`
+  → 必须命中 B 且不含 A 内容；删掉 B 后同参数不得返回 A 内容。
+- 变异验证 2 处（均还原并 `cmp` 确认逐字节一致）：① `plugin.py` 还原 `explicit_sid or runtime_sid` → 2 项转红；
+  ② `_read_zip_member_bounded` 还原 `fh.read()` → 4 项转红。
+- 全量 `pytest tests/` 641 passed；`test_file_reader.py` 全绿；门禁 `gate.sh` PASS 3 / SKIP 0 / FAIL 0。
+- `README.md`：`/file_status`、`/file_bm25` 标「仅管理员」，`search_file(query)` 说明只看当前会话，
+  安全说明补 ZIP 流式限长一段；`_manifest.json` description 补审计整改一句。
+- **未做**：`/clear_file` 未加 `operator`（审计只点两条，且该命令只清当前会话、不回显跨会话信息）；
+  是否收紧留待裁决。记录见 v2.0.1 决策文件。
 
 ## v2.0.0（2026-12-26）配置简化：107 项 → 可见 42 / 隐藏 37 / 删除 28 + 提交前安全整改
 
